@@ -16,6 +16,8 @@ Avec ADB, `adb shell getprop ro.product.cpu.abilist` indique les ABI prises en c
 
 ## Correctif beta.17.1
 
+[Recette sur Android 8.1 ARM32, limites et empreintes des trois APK](docs/RECETTE-BETA17.1-OREO.md).
+
 - **Alpine ARM32.** Le terminal, le mode Code et l’aperçu utilisent désormais le même environnement Linux : `/tmp` dans l’invité, informations du processus et du CPU disponibles, chemins Python et bibliothèques Android non transmis aux interpréteurs. Sur un noyau ARM 3.x, PRoot utilise son mode de compatibilité avec la **vraie** version du noyau et Node utilise `--jitless` (sans JIT ; WebAssembly peut être indisponible). L’installateur vérifie du code Python **et** JavaScript. Un volume beta.17 se revérifie sur place sans réinitialiser les paquets, l’utilisateur ni le workspace.
 - **Paquets après installation.** Sur ARM32, les entrées officielles Alpine 3.22 du terminal passent par le même HTTPS vérifié que lors de l’installation. Le relais privé est arrêté avec la commande, le terminal ou l’aperçu. Le fichier de dépôts d’origine, les miroirs personnels et les signatures `apk` sont conservés. Pas de résolveur effacé lorsqu’Android ne fournit pas de DNS.
 - **NemApi.** Plus de notification permanente « NEMESIS actif », de relance périodique ni de réveil du moteur au démarrage du téléphone. Une tâche déjà lancée continue quand on quitte l’interface. Android peut afficher **« Tâche NEMESIS en cours »** pendant cette tâche en arrière-plan ; elle disparaît au retour ou à la fin. Quand l’app n’est plus visible et qu’aucune tâche ne tourne, le port et le navigateur sont libérés après quatre secondes. Les discussions et le stockage de session sont conservés.

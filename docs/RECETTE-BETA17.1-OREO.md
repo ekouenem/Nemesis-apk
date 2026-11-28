@@ -30,3 +30,14 @@ Système Android 8.1.0/API 27, `zygote32`, ABI `armeabi-v7a,armeabi`, QEMU en AA
 ### Contrôle complémentaire pip (hors framework)
 
 Sur le banc natif ARM32/3.18.74+ sans carte réseau, le profil de lancement final a aussi exécuté un script par stdin (`STDIN=42`), créé un venv (`VENV=42`), installé une petite wheel locale avec `python3 -m pip install --no-index --no-deps --target …`, puis importé ce module depuis le venv (`INSTALLED_WHEEL=42`). Node a lu `/etc/alpine-release` et rendu `3.22.8:49` ; SQLite a rendu `42`. Statut global **0**. Cela démontre l’installation et l’import par pip dans ce banc natif ; ce n’est ni un test du PyPI public ni une preuve de correction sur le téléphone physique.
+
+## Résultats sur les APK finales
+
+| Profil Oreo ARM32 | Résultat dans le processus de l’application |
+|---|---|
+| Installation vierge | `nativeArm32Alpine` : Python `-c` et stdin, venv, pip, JS/npm, paquets signés, SQLite et PTY : **OK (1 test)**. |
+| Après arrêt et réouverture | Même contrôle avec `expectInstalled=true` : **OK (1 test)**, volume réutilisé. |
+| Mise à jour depuis l’APK publique `.17` | `seedPreviousArm32` puis `pm install -r` et `expectMigration=true` : **OK (1 test) chacun**. Fichier (contenu et inode) et conversation conservés ; mêmes commandes et PTY réussis. |
+| Tâche et moteur local | `idleBackgroundAndWake` : **OK (1 test)** sur ARM32 et, séparément, sur Intel API 27. |
+
+Les empreintes des APK installées par PackageManager concordent avec celles du tableau. Le cas initial du téléphone n’a pas été enregistré sur ce matériel physique. La recette établit le fonctionnement sur ce profil émulateur, non une garantie pour tous les noyaux OEM. L’APK ARM64 a été validée côté binaire, pas dynamiquement sur un appareil ARM64. Aucun fournisseur d’inférence ni compte distant n’a servi à ces tests.
