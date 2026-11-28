@@ -10,6 +10,7 @@ android {
         assets.srcDirs = ['../nemapi/app/src/main/assets']
         manifest.srcFile 'src/main/AndroidManifest.xml'
     } }
+    sourceSets.test.java.srcDir '../nemapi/app/src/test/java'
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = '17' }
 }

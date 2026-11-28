@@ -147,6 +147,23 @@ class ReleaseAcceptanceTest {
         } finally { m.callAttr("environment_terminal_close", terminal, "alpine") }
     }
 
+    /** Run only against the previous, signed APK on its own blank throwaway disk. */
+    @Test fun seedPreviousArm32() {
+        val c=disposableContext(); assertEquals(27,Build.VERSION.SDK_INT)
+        assertEquals(21,c.packageManager.getPackageInfo(c.packageName,0).versionCode)
+        val abi=AgentRuntimeBootstrap.processAbi();assertEquals("armeabi-v7a",abi)
+        if (!Python.isStarted()) Python.start(AndroidPlatform(c))
+        val py=Python.getInstance();val m=py.getModule("mobile_agent");val rt=py.getModule("proot_runtime")
+        m.callAttr("configure",c.filesDir.absolutePath,-1,"","",c.applicationInfo.nativeLibraryDir,abi,"")
+        val g=File(rt.callAttr("_target_path","alpine").toString());assertFalse(g.exists())
+        val r=m.json("environment_install","alpine");assertTrue(r.optString("error"),r.optBoolean("toolchain_ready"))
+        assertEquals("3",File(g,".nemesis-toolchain-v3").readText().trim());assertFalse(File(g,".nemesis-arm-execution-v1").exists())
+        val sid=m.json("create_session","code").getString("id");m.callAttr("rename_session",sid,"Migration-"+sid)
+        val sentinel=File(g,"home/nemesis/.release-acceptance-fixture");assertTrue(sentinel.createNewFile());sentinel.writeText(sid)
+        c.getSharedPreferences("n171-recipe",Context.MODE_PRIVATE).edit().putString("sid",sid).putLong("inode",Os.stat(sentinel.path).st_ino).commit()
+        proof("Original beta.17 code 21 created a signed armhf Alpine volume, a conversation and a private sentinel before package update.")
+    }
+
     @Test fun nativeArm32Alpine() {
         val c = disposableContext(); val abi = AgentRuntimeBootstrap.processAbi()
         assertEquals("armeabi-v7a", abi); assertEquals(abi, Build.SUPPORTED_ABIS.first())
@@ -157,11 +174,21 @@ class ReleaseAcceptanceTest {
         m.callAttr("configure", c.filesDir.absolutePath, -1, "", "", c.applicationInfo.nativeLibraryDir, abi, "")
         val lib = File(c.applicationInfo.nativeLibraryDir, "libproot.so")
         assertEquals(abi, rt.callAttr("_native_abi", lib.path).toString())
+        assertEquals(22,c.packageManager.getPackageInfo(c.packageName,0).versionCode)
+        val migration=args.getString("expectMigration")=="true"; val g=File(rt.callAttr("_target_path","alpine").toString())
+        val pref=c.getSharedPreferences("n171-recipe",Context.MODE_PRIVATE);val previous=pref.getString("sid",null)
+        fun sameVolumeAndSession(){
+            assertNotNull(previous);val f=File(g,"home/nemesis/.release-acceptance-fixture");assertEquals(previous,f.readText())
+            assertEquals(pref.getLong("inode",-1),Os.stat(f.path).st_ino)
+            val rows=org.json.JSONArray(m.callAttr("list_sessions").toString());assertEquals(1,(0 until rows.length()).count{rows.getJSONObject(it).let{row->row.getString("id")==previous && row.getString("title")=="Migration-"+previous}})
+        }
+        if(migration){assertTrue(rt.json("status","alpine").getBoolean("installed"));assertFalse(File(g,".nemesis-arm-execution-v1").exists());sameVolumeAndSession()}
         val second = args.getString("expectInstalled") == "true"
         assertEquals("Start from an empty disposable profile", second, rt.json("status", "alpine").optBoolean("toolchain_ready"))
         proof("Android ${Build.VERSION.RELEASE} API ${Build.VERSION.SDK_INT}, ${Os.uname().machine}, kernel ${Os.uname().release}, app UID ${android.os.Process.myUid()}, native PRoot $abi. Start installation, reopen=$second.")
         val result = m.json("environment_install", "alpine")
         assertTrue(result.optString("error").takeLast(2200), result.optBoolean("installed") && result.optBoolean("toolchain_ready"))
+        if(migration){assertTrue(result.getBoolean("tools_updated"));assertTrue(File(g,".nemesis-arm-execution-v1").isFile);sameVolumeAndSession()}
         val progress = m.json("environment_install_progress", "alpine")
         assertEquals("complete", progress.getString("phase")); assertEquals(100, progress.getInt("percent"))
         assertTrue(m.json("environment_install_log", "alpine").getString("log").contains("[verify]"))
@@ -171,6 +198,7 @@ class ReleaseAcceptanceTest {
             val cmd = """
                 set -e; pwd; cat /etc/alpine-release
                 python3 -c 'import hashlib,sqlite3,struct,ssl; print("pointer=",struct.calcsize("P")*8); print("PY="+str(sum(x*x for x in range(5))))'
+                printf 'print("STDIN="+str(6*7))\n' | python3 -
                 d=${'$'}(mktemp -d); python3 -m venv --without-pip "${'$'}d/v"; "${'$'}d/v/bin/python" -c 'print("VENV="+str(6*7))'; rm -rf "${'$'}d"; python3 -m pip --version
                 node -e 'const assert=require("node:assert"); assert.equal(require("node:fs").readFileSync("/etc/alpine-release","utf8").trim(),"3.22.8"); console.log("JS="+[1,2,3].reduce((a,b)=>a+b))'; npm --version; git --version
                 apk --no-cache update && apk --no-cache add sqlite && sqlite3 :memory: 'SELECT 40+2;' | grep -qx 42 && echo APK_SQL_OK
@@ -180,9 +208,9 @@ class ReleaseAcceptanceTest {
             assertTrue(got.optString("error", got.optString("output")).takeLast(400), got.optBoolean("success"))
             val lines = got.getString("output")
             assertTrue(lines.contains("3.22.8")); assertTrue(lines.contains("pointer= 32")); assertTrue(lines.contains("git version"))
-            for(marker in listOf("PY=30","JS=6","VENV=42","APK_SQL_OK"))assertTrue(marker+": "+lines.takeLast(750),lines.lineSequence().any{it==marker})
+            for(marker in listOf("PY=30","STDIN=42","JS=6","VENV=42","APK_SQL_OK"))assertTrue(marker+": "+lines.takeLast(750),lines.lineSequence().any{it==marker})
             testTerminal(m, sid)
-            proof("Alpine: real Python, venv, pip, JS and npm; signed apk update/add + SQLite=42; PTY REL_PTY_armhf_42_49. reopen=$second")
+            proof("Alpine: real Python -c/stdin, venv, pip, JS and npm; signed apk update/add + SQLite=42; PTY REL_PTY_armhf_42_49. reopen=$second, migration=$migration")
         } finally { m.callAttr("delete_session", sid) }
     }
 }
