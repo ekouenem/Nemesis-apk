@@ -21,8 +21,8 @@ android {
         minSdk 26
         targetSdk 28
         ndk { abiFilters(*nemesisAbiFilters) }
-        versionCode 20
-        versionName '0.1.0-beta.16.1'
+        versionCode 21
+        versionName '0.1.0-beta.17'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
     testBuildType project.findProperty('nemesisTestBuildType')?.toString() ?: 'debug'
