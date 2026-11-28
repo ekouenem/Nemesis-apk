@@ -25,26 +25,6 @@ class TermuxIntegrationInstrumentedTest {
   assertTrue(message,condition())
  }
  private fun connectable(port:Int):Boolean = try { Socket().use { it.connect(InetSocketAddress("127.0.0.1",port),400) }; true } catch(_:Exception) { false }
- @Test fun notificationCloseStopsAndOpeningRestarts() {
-  val inst=InstrumentationRegistry.getInstrumentation(); val ctx=inst.targetContext
-  val a=inst.startActivitySync(Intent(ctx,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
-  try {
-   val nm=ctx.getSystemService(NotificationManager::class.java)
-   waitUntil("notification absente") { nm.activeNotifications.any { it.id==4101 } && EmbeddedRuntime.enabled }
-   val port=EmbeddedRuntime.port(); assertTrue(connectable(port))
-   val n=nm.activeNotifications.first { it.id==4101 }.notification
-   val close=n.actions.firstOrNull { it.title.toString()=="Fermer" } ?: throw AssertionError("Action Fermer absente")
-   inst.runOnMainSync { a.moveTaskToBack(true) }; inst.waitForIdleSync()
-   close.actionIntent.send()
-   waitUntil("NemApi doit être arrêté") { !EmbeddedRuntime.enabled && !NemesisService.isEnabled(ctx) && nm.activeNotifications.none { it.id==4101 } }
-   assertFalse("port fermé",connectable(port))
-   assertNull("redémarrage périodique annulé",ctx.getSystemService(JobScheduler::class.java).getPendingJob(RuntimeRecoveryJob.ID))
-   val resume=Intent(ctx,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-   ctx.startActivity(resume)
-   waitUntil("NemApi doit redémarrer à l’ouverture") { EmbeddedRuntime.enabled && NemesisService.isEnabled(ctx) && nm.activeNotifications.any { it.id==4101 } }
-   assertTrue(connectable(EmbeddedRuntime.port()))
-  } finally { a.finish() }
- }
  @Test fun realTermuxSshCommandAndSftp() {
   val args=InstrumentationRegistry.getArguments()
   assumeTrue(args.getString("termux_real")=="true")

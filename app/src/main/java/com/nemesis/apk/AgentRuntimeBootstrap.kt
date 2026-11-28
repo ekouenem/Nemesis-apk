@@ -20,15 +20,22 @@ object AgentRuntimeBootstrap {
             task.get(20,java.util.concurrent.TimeUnit.SECONDS)
         }
     }
+    @Volatile private var dnsContext:Context?=null
+    fun trackNetwork(c:Context) { dnsContext=c.applicationContext }
+    @JvmStatic fun currentDns():String = try {
+        val manager=dnsContext?.getSystemService(android.net.ConnectivityManager::class.java)
+        manager?.activeNetwork?.let { manager.getLinkProperties(it)?.dnsServers }.orEmpty()
+            .mapNotNull { it.hostAddress?.substringBefore('%') }.joinToString(",")
+    } catch (_:SecurityException) { "" }
     fun processAbi():String=(if(android.os.Process.is64Bit()) Build.SUPPORTED_64_BIT_ABIS else Build.SUPPORTED_32_BIT_ABIS).firstOrNull() ?: Build.SUPPORTED_ABIS.first()
-    @Synchronized fun initialize(context:Context){
+    @Synchronized fun initialize(context:Context, forNemApi:Boolean = InferenceStore.engine(context)==InferenceStore.NEM){
         val app=context.applicationContext
         if(!Python.isStarted()) Python.start(AndroidPlatform(app))
         val module=Python.getInstance().getModule("mobile_agent")
         AutomationScheduler.init(app)
-        prepareSelectedProvider(app)
+        if(forNemApi) prepareSelectedProvider(app)
         if(module.callAttr("runtime_configured").toString().equals("true",true)) {
-            if(InferenceStore.engine(app)==InferenceStore.NEM)module.callAttr("configure_endpoint",EmbeddedRuntime.port(),EmbeddedRuntime.token())
+            if(forNemApi)module.callAttr("configure_endpoint",EmbeddedRuntime.port(),EmbeddedRuntime.token())
             return
         }
         SshBridge.init(app);GoogleWorkspaceBridge.init(app);McpSecretBridge.init(app);AndroidComputerBridge.init(app)

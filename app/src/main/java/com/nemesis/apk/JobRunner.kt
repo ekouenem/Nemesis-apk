@@ -24,12 +24,22 @@ object JobRunner {
         if (busySession != null) return false
         val route=InferenceStore.route(context) // one engine for the entire turn
         busySession = id; preview = previewText; lastError = null
+        // A scheduled turn already owns AutomationExecutionService. An interactive turn
+        // starts a normal service while the Activity is visible; only background work promotes it.
+        if (notifyCompletion && !NemesisService.beginTask(context.applicationContext)) {
+            busySession=null; preview=null
+            onUnsent?.invoke("Android n’a pas pu prendre en charge la tâche. Aucun message envoyé.")
+            return false
+        }
         val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
         val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NEMESIS:task")
         try { lock.acquire() } catch (_: Exception) { }
         worker.execute {
             var unsent=false
             try {
+                unsent=true // no provider dispatch until initialization completes
+                AgentRuntimeBootstrap.initialize(context.applicationContext, forNemApi = route.engine==InferenceStore.NEM)
+                unsent=false
                 val result = when(route.engine){
                     InferenceStore.NEM -> JSONObject(Python.getInstance().getModule("mobile_agent").callAttr("send",id,text,attachments).toString())
                     InferenceStore.TH -> {
@@ -48,6 +58,7 @@ object JobRunner {
                     preview = null; busySession = null
                     idleCallbacks.toList().also { idleCallbacks.clear() }
                 }
+                main.post { RuntimeUse.changed() }
                 callbacks.forEach { callback -> main.post { callback() } }
                 if(unsent && error!=null) onUnsent?.let { cb -> main.post { cb(error) } }
                 onComplete?.let { callback -> main.post { callback(error==null,error) } }

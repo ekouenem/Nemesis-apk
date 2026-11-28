@@ -85,24 +85,65 @@ class ReleaseAcceptanceTest {
         }
     }
 
+    /** Local gated turn: no provider request. Exercise the real JobRunner and Android services. */
+    @Test fun idleBackgroundAndWake() {
+        val c=disposableContext(); assertEquals(27,Build.VERSION.SDK_INT)
+        val nm=c.getSystemService(android.app.NotificationManager::class.java)
+        fun notice(id:Int)=nm.activeNotifications.any { it.id==id }
+        fun until(label:String,f:()->Boolean){
+            val end=SystemClock.elapsedRealtime()+60000
+            while(!f() && SystemClock.elapsedRealtime()<end)SystemClock.sleep(150)
+            assertTrue(label,f())
+        }
+        ins.runOnMainSync { WebViewHost.load("about:blank") }
+        val open=android.content.Intent(c,MainActivity::class.java).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK or android.content.Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        val activity=ins.startActivitySync(open) as MainActivity
+        assertFalse(EmbeddedRuntime.enabled);assertFalse(notice(4101));assertFalse(notice(4103))
+        assertNull(c.getSystemService(android.app.job.JobScheduler::class.java).getPendingJob(4102))
+        val py=Python.getInstance();val m=py.getModule("mobile_agent"); val old=m["send"]!!
+        val globals=py.getBuiltins().callAttr("dict")
+        py.getBuiltins().callAttr("exec", """
+            import threading,json
+            gate=threading.Event(); started=threading.Event()
+            def send(*args):
+                started.set()
+                return json.dumps({'ok':gate.wait(180)})
+        """.trimIndent(),globals)
+        val gate=globals.callAttr("__getitem__","gate");val started=globals.callAttr("__getitem__","started")
+        var done=java.util.concurrent.CountDownLatch(1); var ok=false
+        fun begin(){ins.runOnMainSync { assertTrue(JobRunner.start(c,"release-local-turn","local-test","[]","local-test",onComplete={success,_->ok=success;done.countDown()})) };assertTrue(started.callAttr("wait",90).toBoolean());assertEquals(200,models(EmbeddedRuntime.port(),true))}
+        try {
+            m.put("send",globals.callAttr("__getitem__","send"))
+            begin();assertFalse(notice(4101));assertFalse(notice(4103))
+            ins.runOnMainSync { assertTrue(activity.moveTaskToBack(true)) }
+            until("Android protects only the active background task") { notice(4103) && !AppTaskNotifications.foreground }
+            assertTrue(EmbeddedRuntime.enabled);assertNotNull(JobRunner.busySession)
+            gate.callAttr("set"); assertTrue(done.await(90,java.util.concurrent.TimeUnit.SECONDS));assertTrue(ok)
+            until("Runtime, WebView and active task notification stop at idle") { !EmbeddedRuntime.enabled && !WebViewHost.isCreated && !notice(4103) }
+            assertFalse(notice(4101));c.startActivity(open);until("Activity returned"){AppTaskNotifications.foreground};assertFalse(EmbeddedRuntime.enabled)
+            started.callAttr("clear");done=java.util.concurrent.CountDownLatch(1);ok=false; begin();assertTrue(done.await(90,java.util.concurrent.TimeUnit.SECONDS));assertTrue(ok);assertEquals("about:blank",WebViewHost.currentUrl)
+            proof("No idle notice or periodic job; task survived Home, completed, port and renderer released; next local request woke NemApi. No provider message.")
+        } finally { gate.callAttr("set");m.put("send",old);ins.runOnMainSync { activity.finish() } }
+    }
+
     private fun testTerminal(m: PyObject, sid: String) {
         val start = m.json("environment_terminal_start", "alpine", 80, 24, sid)
         assertTrue(start.optString("error"), start.getBoolean("success"))
         val terminal = start.getString("session_id")
         try {
             // Marker is constructed by printf: a PTY echo of the input is not proof.
-            val command = "printf 'REL_%s_%s\\n' PTY \"\$(/sbin/apk --print-arch)\"\n"
+            val command = "p=\$(python3 -c 'print(6*7)') && n=\$(node -e 'console.log(7*7)') && printf 'REL_%s_%s_%s_%s\\n' PTY \"\$(/sbin/apk --print-arch)\" \"\$p\" \"\$n\"\n"
             val data = Base64.encodeToString(command.toByteArray(), Base64.NO_WRAP)
             assertTrue(m.json("environment_terminal_write", terminal, data, "alpine").getBoolean("success"))
             val output = StringBuilder(); val until = SystemClock.elapsedRealtime() + 120000
-            while (SystemClock.elapsedRealtime() < until && !output.contains("REL_PTY_armhf")) {
+            while (SystemClock.elapsedRealtime() < until && !output.contains("REL_PTY_armhf_42_49")) {
                 val part = m.json("environment_terminal_read", terminal, "alpine")
                 assertTrue(part.optString("error"), part.getBoolean("success"))
                 output.append(String(Base64.decode(part.getString("output_b64"), Base64.DEFAULT)))
                 if (part.optBoolean("closed")) break
                 SystemClock.sleep(250)
             }
-            assertTrue(output.toString().takeLast(500), output.contains("REL_PTY_armhf"))
+            assertTrue(output.toString().takeLast(500), output.contains("REL_PTY_armhf_42_49"))
         } finally { m.callAttr("environment_terminal_close", terminal, "alpine") }
     }
 
@@ -110,7 +151,7 @@ class ReleaseAcceptanceTest {
         val c = disposableContext(); val abi = AgentRuntimeBootstrap.processAbi()
         assertEquals("armeabi-v7a", abi); assertEquals(abi, Build.SUPPORTED_ABIS.first())
         assertTrue(Build.SUPPORTED_64_BIT_ABIS.isEmpty()); assertFalse(android.os.Process.is64Bit())
-        assertTrue(Os.uname().machine.startsWith("armv7")); assertTrue(Build.VERSION.SDK_INT >= 26)
+        assertTrue(Os.uname().machine in setOf("armv7l","armv8l")); assertEquals(27,Build.VERSION.SDK_INT); assertTrue(Build.VERSION.RELEASE.startsWith("8.1"))
         if (!Python.isStarted()) Python.start(AndroidPlatform(c))
         val py = Python.getInstance(); val m = py.getModule("mobile_agent"); val rt = py.getModule("proot_runtime")
         m.callAttr("configure", c.filesDir.absolutePath, -1, "", "", c.applicationInfo.nativeLibraryDir, abi, "")
@@ -118,7 +159,7 @@ class ReleaseAcceptanceTest {
         assertEquals(abi, rt.callAttr("_native_abi", lib.path).toString())
         val second = args.getString("expectInstalled") == "true"
         assertEquals("Start from an empty disposable profile", second, rt.json("status", "alpine").optBoolean("toolchain_ready"))
-        proof("Android API ${Build.VERSION.SDK_INT}, ${Os.uname().machine}, app UID ${android.os.Process.myUid()}, native PRoot $abi. Start installation, reopen=$second.")
+        proof("Android ${Build.VERSION.RELEASE} API ${Build.VERSION.SDK_INT}, ${Os.uname().machine}, kernel ${Os.uname().release}, app UID ${android.os.Process.myUid()}, native PRoot $abi. Start installation, reopen=$second.")
         val result = m.json("environment_install", "alpine")
         assertTrue(result.optString("error").takeLast(2200), result.optBoolean("installed") && result.optBoolean("toolchain_ready"))
         val progress = m.json("environment_install_progress", "alpine")
@@ -127,14 +168,21 @@ class ReleaseAcceptanceTest {
         assertTrue(m.json("environment_set", "alpine").getBoolean("success"))
         val sid = m.json("create_session", "code").getString("id")
         try {
-            val cmd = "set -e; pwd; cat /etc/alpine-release; id -un; python3 -c 'import struct; print(\"pointer=\",struct.calcsize(\"P\")*8)'; node --version; npm --version; git --version"
+            val cmd = """
+                set -e; pwd; cat /etc/alpine-release
+                python3 -c 'import hashlib,sqlite3,struct,ssl; print("pointer=",struct.calcsize("P")*8); print("PY="+str(sum(x*x for x in range(5))))'
+                d=${'$'}(mktemp -d); python3 -m venv --without-pip "${'$'}d/v"; "${'$'}d/v/bin/python" -c 'print("VENV="+str(6*7))'; rm -rf "${'$'}d"; python3 -m pip --version
+                node -e 'const assert=require("node:assert"); assert.equal(require("node:fs").readFileSync("/etc/alpine-release","utf8").trim(),"3.22.8"); console.log("JS="+[1,2,3].reduce((a,b)=>a+b))'; npm --version; git --version
+                apk --no-cache update && apk --no-cache add sqlite && sqlite3 :memory: 'SELECT 40+2;' | grep -qx 42 && echo APK_SQL_OK
+            """.trimIndent()
             val resp = m.callAttr("_execute_bash", cmd, 360, sid)
             val got = JSONObject(py.getModule("json").callAttr("dumps", resp).toString())
             assertTrue(got.optString("error", got.optString("output")).takeLast(400), got.optBoolean("success"))
             val lines = got.getString("output")
             assertTrue(lines.contains("3.22.8")); assertTrue(lines.contains("pointer= 32")); assertTrue(lines.contains("git version"))
+            for(marker in listOf("PY=30","JS=6","VENV=42","APK_SQL_OK"))assertTrue(marker+": "+lines.takeLast(750),lines.lineSequence().any{it==marker})
             testTerminal(m, sid)
-            proof("Alpine: completed, verified, selected; PTY armhf. " + lines.takeLast(240))
+            proof("Alpine: real Python, venv, pip, JS and npm; signed apk update/add + SQLite=42; PTY REL_PTY_armhf_42_49. reopen=$second")
         } finally { m.callAttr("delete_session", sid) }
     }
 }

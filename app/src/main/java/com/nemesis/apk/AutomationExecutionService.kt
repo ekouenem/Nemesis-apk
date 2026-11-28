@@ -32,7 +32,7 @@ class AutomationExecutionService:Service(){
     }
     private fun runAutomation(id:String,startId:Int){
         try{
-            AgentRuntimeBootstrap.initialize(applicationContext)
+            AgentRuntimeBootstrap.initialize(applicationContext, forNemApi = false)
             val module=Python.getInstance().getModule("mobile_agent")
             val due=JSONObject(module.callAttr("automation_due",id).toString())
             if(!due.optBoolean("success")||!due.optBoolean("due")){

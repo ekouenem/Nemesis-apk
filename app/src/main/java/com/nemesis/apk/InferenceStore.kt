@@ -64,7 +64,7 @@ internal object InferenceStore {
     @Synchronized fun update(c:Context,id:String,cfg:JSONObject){require(id==selected(c)&&model(c,id)!=null);prefs(c).edit().putString("cfg:$id",cfg.toString()).apply()}
     @Synchronized fun select(c:Context,id:String):Boolean {
         if(id !in setOf(NEM,TH,OFF) || (id==TH && (!hasKey(c)||model(c)==null)))return false
-        prefs(c).edit().putString("engine",id).apply();return true
+        prefs(c).edit().putString("engine",id).apply();RuntimeUse.selectionChanged(c.applicationContext);return true
     }
     data class Route(val engine:String,val settings:String,val rev:Long)
     @Synchronized fun route(c:Context):Route {

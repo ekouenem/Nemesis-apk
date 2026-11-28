@@ -9,7 +9,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args):return None
 
 @contextlib.contextmanager
-def repositories(root,arch):
+def mirror(arch):
     if arch not in ('armhf','armv7'):raise ValueError('Architecture du relais non prise en charge')
     stem='/'+secrets.token_hex(16)+'/';rule=re.compile(r'(main|community)/'+re.escape(arch)+r'/(?:APKINDEX\.tar\.gz|[A-Za-z0-9][A-Za-z0-9._+~-]{0,220}\.apk)\Z',re.ASCII)
     url='https://dl-cdn.alpinelinux.org/alpine/v3.22/';tls=ssl.create_default_context(cafile=certifi.where());slots=threading.BoundedSemaphore(5)
@@ -45,14 +45,30 @@ def repositories(root,arch):
                             self.wfile.write(b);left-=len(b)
             except (OSError,EOFError,ValueError,urllib.error.URLError):
                 if not begun:self.send_error(502,'Official HTTPS mirror unavailable')
+    with Server(('127.0.0.1',0),Handler) as server:
+        thread=threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True);thread.start()
+        try: yield 'http://127.0.0.1:%d%s' % (server.server_port,stem)
+        finally: server.shutdown();thread.join(3)
+
+@contextlib.contextmanager
+def repositories(root,arch):
     folder=Path(root)/'etc/apk'
     if folder.is_symlink() or folder.resolve().parent.parent!=Path(root).resolve():raise ValueError('Dossier apk invalide')
-    with Server(('127.0.0.1',0),Handler) as server:
-        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start();file=None
-        try:
-            with tempfile.NamedTemporaryFile(mode='w',encoding='ascii',dir=folder,prefix='nemesis-install-',delete=False) as f:
-                file=Path(f.name);f.writelines('http://127.0.0.1:%d%s%s\n'%(server.server_port,stem,repo) for repo in ('main','community'))
-            yield '/etc/apk/'+file.name
-        finally:
-            server.shutdown();thread.join(3)
-            if file is not None:file.unlink(missing_ok=True)
+    with mirror(arch) as base, tempfile.NamedTemporaryFile(mode='w',encoding='ascii',dir=folder,prefix='nemesis-install-') as f:
+        f.writelines(base+repo+'\n' for repo in ('main','community'));f.flush()
+        yield '/etc/apk/'+Path(f.name).name
+
+@contextlib.contextmanager
+def session_repositories(root,scratch,arch):
+    """Mount a per-process view; never change the volume's file, its comments or third-party mirrors."""
+    src=Path(root)/'etc/apk/repositories'
+    if src.resolve()!=src or not src.is_file() or src.stat().st_size>128*1024:
+        yield []; return
+    old=src.read_bytes()
+    # Match only entire official URL entries; preserve custom repos and never accept HTTP upstream.
+    match=re.compile(rb'(?m)^([ \t]*)https://dl-cdn\.alpinelinux\.org/alpine/v3\.22/(main|community)/?(?=[ \t]*(?:#|\r?$))')
+    if not match.search(old):
+        yield []; return
+    with mirror(arch) as base, tempfile.NamedTemporaryFile(dir=scratch,prefix='apk-session-') as f:
+        f.write(match.sub(lambda m:m[1]+base.encode('ascii')+m[2],old));f.flush()
+        yield ['-b',f.name+':/etc/apk/repositories']

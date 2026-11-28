@@ -1,4 +1,6 @@
 """On-demand, checksummed Linux root filesystems and PRoot execution for NEMESIS."""
+import contextlib
+import tempfile
 import hashlib
 import ctypes
 import errno
@@ -162,11 +164,15 @@ def _installed_size_cached(path, version):
 
 
 def _toolchain_ready(path):
+    if _ANDROID_ABI=='armeabi-v7a' and Path(path).name.startswith(SPECS['alpine']['root']+'-'):
+        if not (Path(path)/'.nemesis-arm-execution-v1').is_file(): return False
     try: return (Path(path) / ".nemesis-toolchain-v3").read_text(encoding="ascii").strip() == "3"
     except OSError: return False
 
 
 def _mark_toolchain_ready(path):
+    if _ANDROID_ABI=='armeabi-v7a' and Path(path).name.startswith(SPECS['alpine']['root']+'-'):
+        (Path(path)/'.nemesis-arm-execution-v1').write_text('1\n',encoding='ascii')
     (Path(path) / ".nemesis-toolchain-v3").write_text("3\n", encoding="ascii")
     marker = Path(path) / ".nemesis-rootfs-ready"
     try:
@@ -502,13 +508,74 @@ def _ensure_native_libs():
     return libs, tmp
 
 
+_GUEST_PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+
+
+def _old_arm_kernel():
+    return _ANDROID_ABI=='armeabi-v7a' and os.uname().release.split('.',1)[0]=='3'
+
+
+def _launch(libs, guest, work, binds, argv, variables=None):
+    # Bionic needs the APK library path to start PRoot. musl, Python and Node must NOT
+    # inherit that path or Chaquopy's PYTHON*/SSL*/TMPDIR. Use the guest env utility.
+    prefix=[str(libs/'libproot.so'),'-0','-r',str(guest)]
+    guest_env={'HOME':'/root','PATH':_GUEST_PATH,'TMPDIR':'/tmp','LANG':'C.UTF-8','HOSTNAME':'nemesis','DEBIAN_FRONTEND':'noninteractive'}
+    if _old_arm_kernel():
+        # Use PRoot's auxv compatibility handling (including vDSO), without claiming
+        # a newer kernel. Keep Android's own seccomp and SELinux policy untouched.
+        prefix+=['-k',os.uname().release]
+        guest_env['NODE_OPTIONS']='--jitless'
+    guest_env.update(variables or {})
+    for path in ('/dev/null','/dev/zero','/dev/urandom','/dev/random','/proc','/sys/devices/system/cpu'):
+        prefix+=['-b',path]
+    return prefix+list(binds)+['-w',work,'/usr/bin/env','-i']+[k+'='+v for k,v in guest_env.items()]+list(argv)
+
+
+def _dns_now():
+    raw=_DNS_SERVERS
+    try:
+        from java import jclass
+        raw=str(jclass('com.nemesis.apk.AgentRuntimeBootstrap').currentDns()) or raw
+    except (ImportError,AttributeError,RuntimeError): pass
+    result=[]
+    for entry in raw.split(','):
+        try: ip=str(ipaddress.ip_address(entry.strip()))
+        except ValueError: continue
+        if ip not in result: result.append(ip)
+    return result[:3]
+
+
+@contextlib.contextmanager
+def _session_mounts(guest,tmp,distro):
+    with contextlib.ExitStack() as stack:
+        binds=[]; dns=_dns_now()
+        if dns:
+            f=stack.enter_context(tempfile.NamedTemporaryFile(dir=tmp,prefix='dns-'))
+            f.write(''.join('nameserver '+ip+'\n' for ip in dns).encode('ascii'));f.flush()
+            binds+=['-b',f.name+':/etc/resolv.conf']
+        if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a':
+            from alpine_install_transport import session_repositories
+            binds+=stack.enter_context(session_repositories(guest,tmp,'armhf'))
+        yield binds
+
+
+def _spawn_session(guest,tmp,distro,build,**kwargs):
+    # The PTY or preview may outlive the Activity. Retain its mirror only until
+    # the PRoot process exits, even when the guest exits without an explicit close.
+    with contextlib.ExitStack() as stack:
+        binds=stack.enter_context(_session_mounts(guest,tmp,distro))
+        process=subprocess.Popen(build(binds),**kwargs); resources=stack.pop_all()
+    def reap():
+        try: process.wait()
+        finally: resources.close()
+    threading.Thread(target=reap,daemon=True,name='guest-cleanup').start()
+    return process
+
+
+_ARM_CHECK="python3 -c 'import hashlib,sqlite3,struct,sys; assert struct.calcsize(\"P\")==4 and sum(i*i for i in range(5))==30; print(\"PY_OK\")' && node -e 'if(require(\"node:fs\").readFileSync(\"/etc/alpine-release\",\"utf8\").length<3 || [1,2,3].reduce((a,b)=>a+b)!==6)process.exit(2); console.log(\"JS_OK\")'"
+
 def _guest_args(guest, command, libs, extra_args=()):
-    args = [str(libs / "libproot.so"), "-0", "-r", str(guest),
-            "-b", "/dev/null", "-b", "/dev/zero", "-b", "/dev/urandom", "-b", "/dev/random",
-            "-b", "/proc", "-b", "/sys", "-w", "/root"]
-    args.extend(extra_args)
-    args.extend(["/bin/sh", "-c", command])
-    return args
+    return _launch(libs,guest,'/root',extra_args,['/bin/sh','-c',command])
 
 
 def _run_guest(guest, command, timeout=1800, label="guest", libs=None, tmp=None, extra_args=(),
@@ -706,9 +773,7 @@ def _bootstrap_tools(distro, guest, progress=None):
     if distro == "debian":
         _prime_debian_mirror_hosts(guest)
     if progress: progress("packages",76,"Installation des paquets et configuration de l’utilisateur nemesis…")
-    args = [str(libs / "libproot.so"), "-0", "-r", str(guest),
-            "-b", "/dev/null", "-b", "/dev/zero", "-b", "/dev/urandom", "-b", "/dev/random",
-            "-b", "/proc", "-b", "/sys", "-w", "/root", "/bin/sh", "-c", command]
+    args = _guest_args(guest,command,libs)
     import contextlib
     transport=contextlib.nullcontext(None)
     if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a':
@@ -738,6 +803,8 @@ def _bootstrap_tools(distro, guest, progress=None):
     verify_command=("command -v git python3 node npm sudo >/dev/null && "
                     "grep -qx nemesis /etc/hostname && id nemesis && "
                     "printf 'nemesis123\\n' | su -s /bin/sh -c 'sudo -S -p NEMESIS_PROMPT id -un' nemesis")
+    if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a':
+        verify_command+=' && '+_ARM_CHECK
     verify = subprocess.run(args[:-3] + ["/bin/sh", "-c", verify_command], env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, check=False)
     verify_output = verify.stdout.decode("utf-8", "replace")
@@ -768,7 +835,11 @@ def install(distro):
             _set_install_progress(distro,"packages",72,"Mise à niveau des outils et configuration de nemesis…")
             with _ROOTFS_LOCK:
                 if not _toolchain_ready(target):
-                    _bootstrap_tools(distro,target,lambda phase,p,detail:_set_install_progress(distro,phase,p,detail))
+                    if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a' and (target/'.nemesis-toolchain-v3').is_file():
+                        # Upgrade a beta.17 volume in place, offline. No apk install, identity reset or deletion.
+                        code,output=_run_guest(target,_ARM_CHECK,timeout=120,label='verify',distro=distro)
+                        if code!=0: raise RuntimeError('Exécution Python/Node ARM32 : code %s. %s' % (code,output[-700:]))
+                    else: _bootstrap_tools(distro,target,lambda phase,p,detail:_set_install_progress(distro,phase,p,detail))
                     _mark_toolchain_ready(target)
             result=json.loads(status(distro));result["tools_updated"]=True
             _set_install_progress(distro,"complete",100,"Outils et compte nemesis configurés.")
@@ -918,45 +989,16 @@ def execute(command, timeout_seconds=120, workspace="", distro="alpine"):
         if not command or not str(command).strip():
             raise ValueError("Commande vide")
         distro, spec, (arch, _) = _spec(distro)
-        native_dir = Path(_NATIVE_LIB_DIR)
-        data_dir = Path(_FILES_DIR) / "nemesis-linux"
         guest = _target_path(distro)
-        if not _is_ready(guest, spec["version"]):
-            raise ValueError("Cette distribution n'est pas installée")
-        libs = data_dir / "libs"
-        tmp = data_dir / "tmp" / distro
-        libs.mkdir(parents=True, exist_ok=True)
-        tmp.mkdir(parents=True, exist_ok=True)
-        for name in ("libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"):
-            source = native_dir / name
-            if not source.is_file():
-                raise RuntimeError("Bibliothèque PRoot absente: " + name)
-            target = libs / ("proot-loader" if name == "libproot-loader.so" else name)
-            if not target.exists() or target.stat().st_size != source.stat().st_size:
-                shutil.copyfile(source, target)
-            os.chmod(target, 0o700 if name in ("libproot.so", "libproot-loader.so") else 0o600)
-        versioned = libs / "libtalloc.so.2"
-        if not versioned.exists():
-            os.symlink("libtalloc.so", str(versioned))
-        resolver = guest / "etc/resolv.conf"
-        try:
-            resolver.unlink()
-        except FileNotFoundError:
-            pass
-        dns = [x.strip() for x in _DNS_SERVERS.split(",") if x.strip()]
-        resolver.write_text("".join("nameserver " + x + "\n" for x in dns), encoding="ascii")
-        host_workspace = linux_volume.mount(_FILES_DIR,workspace)
-        host_workspace.mkdir(parents=True, exist_ok=True)
-        (guest / "workspace").mkdir(exist_ok=True)
-        env = os.environ.copy()
-        env.update({"PROOT_LOADER": str(libs / "proot-loader"), "PROOT_TMP_DIR": str(tmp), "PROOT_NO_SECCOMP": "1",
-                    "LD_LIBRARY_PATH": str(libs) + ":" + str(native_dir), "TMPDIR": str(tmp),
-                    "HOME": "/root", "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"})
-        args = [str(libs / "libproot.so"), "-0", "-r", str(guest),
-                "-b", "/dev/null", "-b", "/dev/zero", "-b", "/dev/urandom", "-b", "/dev/random",
-                "-b", _skills_bind(guest), "-b", str(host_workspace) + ":/workspace", "-w", "/workspace", "/bin/sh", "-c", 'if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; else exec /bin/sh -c "$1"; fi', "nemesis-shell", str(command)]
-        completed = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                   timeout=max(1, min(int(timeout_seconds), 600)), check=False)
+        if not _is_ready(guest, spec['version']): raise ValueError("Cette distribution n'est pas installée")
+        libs,base_tmp=_ensure_native_libs(); tmp=base_tmp/distro; tmp.mkdir(exist_ok=True)
+        host_workspace=linux_volume.mount(_FILES_DIR,workspace);host_workspace.mkdir(parents=True,exist_ok=True)
+        (guest/'workspace').mkdir(exist_ok=True)
+        shell=['/bin/sh','-c','if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; else exec /bin/sh -c "$1"; fi','nemesis-shell',str(command)]
+        with _session_mounts(guest,tmp,distro) as binds:
+            args=_launch(libs,guest,'/workspace',binds+['-b',_skills_bind(guest),'-b',str(host_workspace)+':/workspace'],shell)
+            completed=subprocess.run(args,env=_proot_env(libs,tmp),stdout=subprocess.PIPE,stderr=subprocess.STDOUT,
+                                     timeout=max(1,min(int(timeout_seconds),600)),check=False)
         output = completed.stdout.decode("utf-8", "replace")[:512 * 1024]
         return _data({"success": completed.returncode == 0, "exit_code": completed.returncode,
                       "output": output, "executor": "proot", "distro": distro,
@@ -1035,33 +1077,12 @@ def terminal_start(distro, workspace="", columns=80, rows=24):
         guest = _target_path(distro)
         if not _is_ready(guest, spec["version"]):
             raise ValueError("Cette distribution n'est pas installée")
-        native_dir = Path(_NATIVE_LIB_DIR)
-        data_dir = Path(_FILES_DIR) / "nemesis-linux"
-        libs = data_dir / "libs"
-        tmp = data_dir / "tmp" / (distro + "-terminal")
-        libs.mkdir(parents=True, exist_ok=True); tmp.mkdir(parents=True, exist_ok=True)
-        for name in ("libproot.so", "libproot-loader.so", "libtalloc.so", "libandroid-shmem.so"):
-            source = native_dir / name
-            if not source.is_file(): raise RuntimeError("Bibliothèque PRoot absente: " + name)
-            target = libs / ("proot-loader" if name == "libproot-loader.so" else name)
-            if not target.exists() or target.stat().st_size != source.stat().st_size: shutil.copyfile(source,target)
-            os.chmod(target,0o700 if name in ("libproot.so","libproot-loader.so") else 0o600)
-        versioned=libs/"libtalloc.so.2"
-        if not versioned.exists(): os.symlink("libtalloc.so",str(versioned))
-        resolver=guest/"etc/resolv.conf"
-        try: resolver.unlink()
-        except FileNotFoundError: pass
-        dns=[x.strip() for x in _DNS_SERVERS.split(",") if x.strip()]
-        resolver.write_text("".join("nameserver "+x+"\n" for x in dns),encoding="ascii")
+        libs,base_tmp=_ensure_native_libs();tmp=base_tmp/(distro+'-terminal');tmp.mkdir(exist_ok=True)
         host_workspace=linux_volume.mount(_FILES_DIR,workspace)
-        host_workspace.mkdir(parents=True,exist_ok=True); (guest/"workspace").mkdir(exist_ok=True)
-        env=os.environ.copy(); env.update({"PROOT_LOADER":str(libs/"proot-loader"),"PROOT_TMP_DIR":str(tmp),"PROOT_NO_SECCOMP":"1",
-            "LD_LIBRARY_PATH":str(libs)+":"+str(native_dir),"TMPDIR":str(tmp),"HOME":"/root",
-            "PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "TERM":"xterm-256color","COLORTERM":"truecolor"})
-        args=[str(libs/"libproot.so"),"-0","-r",str(guest),"-b","/dev/null","-b","/dev/zero",
-            "-b","/dev/urandom","-b","/dev/random","-b",_skills_bind(guest),"-b",str(host_workspace)+":/workspace",
-            "-w","/workspace","/bin/sh","-i"]
+        host_workspace.mkdir(parents=True,exist_ok=True);(guest/'workspace').mkdir(exist_ok=True)
+        def build(binds):
+            return _launch(libs,guest,'/workspace',binds+['-b',_skills_bind(guest),'-b',str(host_workspace)+':/workspace'],
+                           ['/bin/sh','-i'],{'TERM':'xterm-256color','COLORTERM':'truecolor'})
         master,slave=pty.openpty()
         winsize=struct.pack("HHHH",max(2,int(rows)),max(2,int(columns)),0,0)
         fcntl.ioctl(slave,getattr(termios,"TIOCSWINSZ",0x5414),winsize)
@@ -1070,7 +1091,7 @@ def terminal_start(distro, workspace="", columns=80, rows=24):
             # its controlling terminal so interactive shells get job control.
             fcntl.ioctl(0,termios.TIOCSCTTY,0)
             os.tcsetpgrp(0,os.getpgrp())
-        process=subprocess.Popen(args,env=env,stdin=slave,stdout=slave,stderr=slave,cwd=str(host_workspace),
+        process=_spawn_session(guest,tmp,distro,build,env=_proot_env(libs,tmp),stdin=slave,stdout=slave,stderr=slave,cwd=str(host_workspace),
             close_fds=True,start_new_session=True,preexec_fn=acquire_controlling_tty,bufsize=0)
         os.close(slave); slave=None
         fcntl.fcntl(master,fcntl.F_SETFL,fcntl.fcntl(master,fcntl.F_GETFL)|os.O_NONBLOCK)
@@ -1211,25 +1232,11 @@ def preview_start(session_id,workspace,path,command,port,distro):
         preview_stop(key)
         with socket.socket() as sock:
             if sock.connect_ex(("127.0.0.1",port))==0: raise ValueError("Port déjà utilisé sur l’appareil; choisissez un autre port")
-        data_dir=Path(_FILES_DIR)/"nemesis-linux";libs=data_dir/"libs";tmp=data_dir/"tmp"/("preview-"+distro)
-        libs.mkdir(parents=True,exist_ok=True);tmp.mkdir(parents=True,exist_ok=True)
-        native=Path(_NATIVE_LIB_DIR)
-        for name in ("libproot.so","libproot-loader.so","libtalloc.so","libandroid-shmem.so"):
-            source=native/name
-            if not source.is_file(): raise RuntimeError("Bibliothèque PRoot absente")
-            target_lib=libs/("proot-loader" if name=="libproot-loader.so" else name)
-            if not target_lib.exists() or target_lib.stat().st_size!=source.stat().st_size: shutil.copyfile(source,target_lib)
-            os.chmod(target_lib,0o700 if name in ("libproot.so","libproot-loader.so") else 0o600)
-        if not (libs/"libtalloc.so.2").exists(): os.symlink("libtalloc.so",str(libs/"libtalloc.so.2"))
-        resolver=guest/"etc/resolv.conf"
-        try: resolver.unlink()
-        except FileNotFoundError: pass
-        dns=[x.strip() for x in _DNS_SERVERS.split(",") if x.strip()]
-        if dns: resolver.write_text("".join("nameserver "+x+"\n" for x in dns),encoding="ascii")
-        env=os.environ.copy();env.update({"PROOT_LOADER":str(libs/"proot-loader"),"PROOT_TMP_DIR":str(tmp),"PROOT_NO_SECCOMP":"1","LD_LIBRARY_PATH":str(libs)+":"+str(native),"TMPDIR":str(tmp),"HOME":"/root","PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","HOST":"127.0.0.1","HOSTNAME":"127.0.0.1","PORT":str(port),"VITE_HOST":"127.0.0.1","NEMESIS_PREVIEW_PORT":str(port)})
-        shell="export HOST=127.0.0.1 HOSTNAME=127.0.0.1 PORT=%d VITE_HOST=127.0.0.1 NEMESIS_PREVIEW_PORT=%d; cd %s && %s"%(port,port,shlex.quote(guest_work),cmd)
-        args=[str(libs/"libproot.so"),"-0","-r",str(guest),"-b","/dev/null","-b","/dev/zero","-b","/dev/urandom","-b","/dev/random","-b","/proc","-b","/sys","-b",_skills_bind(guest),"-b",str(root)+":/workspace","-w",guest_work,"/bin/sh","-c",shell]
-        process=subprocess.Popen(args,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)
+        libs,base_tmp=_ensure_native_libs();tmp=base_tmp/('preview-'+distro);tmp.mkdir(exist_ok=True)
+        preview_vars={'HOST':'127.0.0.1','HOSTNAME':'127.0.0.1','PORT':str(port),'VITE_HOST':'127.0.0.1','NEMESIS_PREVIEW_PORT':str(port)}
+        def build(binds):
+            return _launch(libs,guest,guest_work,binds+['-b',_skills_bind(guest),'-b',str(root)+':/workspace'],['/bin/sh','-c',cmd],preview_vars)
+        process=_spawn_session(guest,tmp,distro,build,env=_proot_env(libs,tmp),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)
         deadline=time.monotonic()+45
         ready=False
         while time.monotonic()<deadline:

@@ -70,6 +70,7 @@ object WebViewHost {
         try { val u=java.net.URI(url ?: ""); if(u.scheme=="https" && u.host=="chat.deepseek.com" && u.port == -1 && u.userInfo==null) lastSafeUrl=url!! } catch(_:Exception) {}
     }
     private val main = android.os.Handler(android.os.Looper.getMainLooper())
+    private var generation = 0L // invalidates recovery queued before idle shutdown
     private var container: ViewGroup? = null
     private var appContext: Context? = null
 
@@ -165,6 +166,7 @@ object WebViewHost {
 
         wv.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                if (view !== webView) return
                 super.onPageStarted(view, url, favicon)
                 pageLoading = true
                 lastPageEventAt = android.os.SystemClock.elapsedRealtime()
@@ -176,6 +178,7 @@ object WebViewHost {
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+                if (view !== webView) return
                 super.onPageFinished(view, url)
                 pageLoading = false
                 lastPageEventAt = android.os.SystemClock.elapsedRealtime()
@@ -196,7 +199,9 @@ object WebViewHost {
                     (view.parent as? ViewGroup)?.removeView(view)
                     webView=null; pageLoading=false; currentUrl=lastSafeUrl; DomHealth.noteRestart()
                     try { view.destroy() } catch (_:Throwable) {}
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    val expected=generation
+                    main.post {
+                        if (expected != generation) return@post
                         try { appContext?.let { ensure(it) } } catch(e:Throwable) { NemLog.w("dom", "Reconstruction WebView impossible : ${e.message}") }
                     }
                 }
@@ -293,8 +298,7 @@ object WebViewHost {
 
     fun unbindContainer(expected: ViewGroup? = null) {
         if (expected != null && container !== expected) return
-        val wv = webView ?: return
-        (wv.parent as? ViewGroup)?.removeView(wv)
+        webView?.let { (it.parent as? ViewGroup)?.removeView(it) }
         container = null
     }
 
@@ -304,6 +308,17 @@ object WebViewHost {
         currentUrl = url
         AppState.pageUrl = url
         webView?.loadUrl(url)
+    }
+
+    /** Drop the renderer, not its persistent cookies, WebStorage, or the conversation URL. */
+    fun releaseIdle() {
+        check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+        generation++
+        val old=webView ?: return
+        webView=null; pageLoading=false
+        if(currentUrl!="about:blank") currentUrl=lastSafeUrl
+        (old.parent as? ViewGroup)?.removeView(old)
+        old.stopLoading(); old.destroy()
     }
 
     fun reload() {
@@ -318,7 +333,9 @@ object WebViewHost {
      * n'est renvoyé et l'état « incertain » de la discussion reste intact.
      */
     fun restart() {
+        val expected=generation
         main.post {
+            if (expected != generation) return@post
             val old = webView
             webView = null
             pageLoading = false

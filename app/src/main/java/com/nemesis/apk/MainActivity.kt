@@ -86,8 +86,6 @@ class MainActivity : Activity() {
         selectedFile=saved?.getString("export");saved?.getString("uploadKind")?.let{uploadPlace=Place(it,saved.getString("uploadKey").orEmpty(),saved.getString("uploadEnv").orEmpty())}
         transferDir.listFiles()?.filter{it.lastModified()<System.currentTimeMillis()-172800000L && it.path!=selectedFile && (temporary(it)||it.name.startsWith("reader-"))}?.forEach{it.delete()}
         PreviewBridge.init(this)
-        NemesisService.setEnabled(applicationContext,true)
-        AgentRuntimeBootstrap.prepareSelectedProvider(applicationContext)
         window.statusBarColor = canvas; window.navigationBarColor = white
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         markdown = Markwon.builder(this).usePlugin(TablePlugin.create(this)).build()
@@ -105,11 +103,7 @@ class MainActivity : Activity() {
             val mode=saved?.getString("draftMode")?:"work";val project=saved?.getString("draftProject");drafts[draftKey(mode,project)]=saved?.getString("draft").orEmpty();showHome(mode,project)
         }
         try { py.callAttr("automation_reschedule_all") } catch (_:Exception) { }
-        // Start after heavy Activity initialization so Android can dispatch the service promptly.
-        android.os.Handler(android.os.Looper.getMainLooper()).post {
-            RuntimeRecoveryJob.schedule(applicationContext)
-            startForegroundService(Intent(this, NemesisService::class.java))
-        }
+
     }
     override fun onNewIntent(intent:Intent) {
         super.onNewIntent(intent); setIntent(intent)
@@ -208,21 +202,9 @@ class MainActivity : Activity() {
     }
     override fun onResume() {
         super.onResume()
-        if (!NemesisService.isEnabled(applicationContext)) {
-            NemesisService.setEnabled(applicationContext,true)
-            AgentRuntimeBootstrap.prepareSelectedProvider(applicationContext)
-            if (!busy) configureStorage()
-            startForegroundService(Intent(this, NemesisService::class.java))
-        }
-        if (!busy && InferenceStore.engine(this)==InferenceStore.NEM) {
-            AgentRuntimeBootstrap.prepareSelectedProvider(applicationContext)
-            py.callAttr("configure_endpoint",com.nemap.android.EmbeddedRuntime.port(),com.nemap.android.EmbeddedRuntime.token())
-        }
         webHost?.let { com.nemap.android.web.WebViewHost.bindContainer(it) }
         currentSession?.let { if (screen == "chat") showChat(it) }
     }
-    override fun onStart() { super.onStart(); AppTaskNotifications.foreground=true }
-    override fun onStop() { AppTaskNotifications.foreground=false; super.onStop() }
     override fun onDestroy() {
         PreviewBridge.clear(this)
         streamReader.shutdownNow()
@@ -1621,7 +1603,9 @@ class MainActivity : Activity() {
         val detail = com.nemap.android.core.DomHealth.summary()
         sheet("Redémarrer le moteur DOM ?", "Le navigateur intégré sera reconstruit. Les données, cookies et discussions sont conservés ; aucun message ne sera renvoyé automatiquement. État : $detail") { body, dialog ->
             body.addView(action("Redémarrer", primary, white) {
-                com.nemap.android.EmbeddedRuntime.restartDom()
+                if (InferenceStore.engine(this) != InferenceStore.NEM || busy) { toast("Disponible avec NemApi, hors envoi."); return@action }
+                if (com.nemap.android.EmbeddedRuntime.enabled) com.nemap.android.EmbeddedRuntime.restartDom()
+                else AgentRuntimeBootstrap.prepareSelectedProvider(applicationContext)
                 dialog.dismiss(); toast("Moteur DOM redémarré")
             }); body.addView(gap(8))
             body.addView(action("Annuler", Color.TRANSPARENT, muted) { dialog.dismiss() })
