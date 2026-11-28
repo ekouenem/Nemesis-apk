@@ -26,3 +26,7 @@ Système Android 8.1.0/API 27, `zygote32`, ABI `armeabi-v7a,armeabi`, QEMU en AA
 - Pour chaque appel : `am instrument -w -r -e releaseSandbox true -e class com.nemesis.apk.ReleaseAcceptanceTest#<méthode> com.nemesis.apk.test/androidx.test.runner.AndroidJUnitRunner`. Utiliser l’APK d’instrumentation **release**, même certificat que l’application. Exiger `OK (1 test)` **et** le marqueur `proof` de fin. Un test ignoré n’est pas un succès.
 - Pour Alpine : calcul Python `-c` et stdin, import `sqlite3`/`ssl`, venv exécutable, import et démarrage de pip, JS Node lisant le FS, npm, `apk --no-cache update/add sqlite`, requête SQLite rendant 42 et PTY `REL_PTY_armhf_42_49` construit par les deux interpréteurs. Aucune désactivation de TLS ni des signatures `apk`.
 
+
+### Contrôle complémentaire pip (hors framework)
+
+Sur le banc natif ARM32/3.18.74+ sans carte réseau, le profil de lancement final a aussi exécuté un script par stdin (`STDIN=42`), créé un venv (`VENV=42`), installé une petite wheel locale avec `python3 -m pip install --no-index --no-deps --target …`, puis importé ce module depuis le venv (`INSTALLED_WHEEL=42`). Node a lu `/etc/alpine-release` et rendu `3.22.8:49` ; SQLite a rendu `42`. Statut global **0**. Cela démontre l’installation et l’import par pip dans ce banc natif ; ce n’est ni un test du PyPI public ni une preuve de correction sur le téléphone physique.
