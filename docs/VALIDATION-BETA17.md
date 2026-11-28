@@ -16,9 +16,16 @@ Comparaison au tag `v0.1.0-beta.16` : aucun diff suivi et aucun fichier nouveau 
 
 ## Android ARM32
 
-Le gestionnaire de paquets du téléphone Android 11 ARM32 (noyau `armv7l`, `zygote32`) a installé l’APK final : `versionCode 21`, `0.1.0-beta.17`, ABI `armeabi-v7a`. Le SHA-256 du `base.apk` installé correspond à l’empreinte ci-dessus. Lors d’un premier essai d’instrumentation sur ce binaire, **le système Android** a redémarré ; le runner a signalé `INSTRUMENTATION_ABORTED: System has crashed.` Ce message n’établit pas un crash de NEMESIS.
+**Installation et réouverture réussies le 28 novembre 2026.** Le test a utilisé l’APK release ARM32 ci-dessus, sans modification, sur Android 11 / API 30 : CPU Cortex-A15 émulé par QEMU, noyau `armv7l`, `zygote32`, ABI primaire `armeabi-v7a`, aucune ABI 64 bits. Le gestionnaire de paquets Android a installé l’application et l’instrumentation ; l’installateur Alpine s’est exécuté dans le processus NEMESIS, sous son UID applicatif, pas depuis un shell privilégié.
 
-Avant la renumérotation, une candidate avec les mêmes sources applicatives avait installé Alpine et rouvert le même volume après arrêt forcé, avec `PTY armhf` et `OK (1 test)` aux deux passages. Les fichiers natifs, le code applicatif embarqué et les assets NemApi ont été comparés à la beta.17 ; les seules variations du paquet de dépendances Python sont les horodatages des `.pyc` et leur empreinte de conteneur. Ces résultats ne remplacent pas la recette du binaire final. La préversion reste en brouillon jusqu’à cette recette.
+| Passage de `nativeArm32Alpine` | Preuve dans le terminal de l’application | Résultat AndroidJUnitRunner |
+| --- | --- | --- |
+| Profil vierge, téléchargement et installation des paquets signés | `REL_PTY_armhf` | `OK (1 test)` — 70,432 s |
+| Même volume après `am force-stop com.nemesis.apk` ; `expectInstalled=true` | `REL_PTY_armhf` | `OK (1 test)` — 5,531 s |
+
+Dans les deux passages, l’installateur a déclaré `complete` à 100 %, la phase `[verify]` était présente et le profil Alpine a pu être activé. Depuis une session Code : Alpine **3.22.8**, Python avec pointeurs **32 bits**, Node **v22.23.5**, npm **11.6.4**, Git **2.49.1**. La vérification de l’installateur comprend un essai de `sudo` depuis le compte `nemesis`. La preuve du terminal est la **sortie** d’une commande `printf` : l’écho du texte saisi ne peut pas produire le marqueur attendu.
+
+**Portée.** Image LineageOS/Waydroid 32 bits uniquement, profil jetable sans compte, stockage privé persistant, SELinux désactivé ; réseau du téléphone limité au dépôt Alpine en HTTPS pour cette recette. Les redémarrages du service de stockage observés pendant la mise en place du téléphone virtuel ne constituent pas des plantages de NEMESIS. Le stockage externe FUSE a été désactivé sur cet appareil de test ; le contrôle porte sur le volume **privé de NEMESIS**. Un premier essai a été interrompu par le redémarrage du service système Android. Pour les deux passages concluants, QEMU a piloté l’horloge virtuelle à partir du nombre d’instructions : les durées du tableau sont celles du runner Android, pas des mesures de vitesse sur un téléphone physique. Aucun observateur de watchdog n’a été installé dans ce dernier démarrage. Aucun téléphone physique ni nouvelle installation Alpine sur ARM64 n’est couvert par ces deux passages.
 
 Pour rejouer les deux passages sur une image vierge compatible (application et APK d’instrumentation release signés avec la **même clé**), installer les deux APK, puis :
 
