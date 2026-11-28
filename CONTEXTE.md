@@ -2,7 +2,9 @@
 
 ## Correctif v0.1.0-beta.17 — 28 novembre 2026
 
-Le correctif vise `main` et ne remplace pas le tag universel `v0.1.0-beta.16`. Trois APK release par architecture (code 21, API 26 minimum), certificat identique à celui de beta.16. Sources et assets de NemApi comparés au tag précédent ; le démarrage, la sélection et la reprise du moteur intégré ont été testés hors ligne avec l’APK Intel. La [fiche de validation](docs/VALIDATION-BETA17.md) fait foi pour les résultats ARM32 : ne pas confondre un test de packages armhf sous Linux, un Android amorcé et une installation Alpine réussie par NEMESIS. Les sections suivantes sont des instantanés historiques.
+**Point de reprise :** [rapport de session beta.17](docs/RAPPORT-SESSION-2026-11-28-BETA17.md). La préversion est publiée. Le prochain contrôle est celui du téléphone ARM32 concerné, sans effacer ses données.
+
+Le correctif a été livré sur `main` sans remplacer le tag universel `v0.1.0-beta.16`. Trois APK release par architecture (code 21, API 26 minimum), certificat identique à celui de beta.16. Sources et assets de NemApi comparés au tag précédent ; le démarrage, la sélection et la reprise du moteur intégré ont été testés hors ligne avec l’APK Intel. La [fiche de validation](docs/VALIDATION-BETA17.md) fait foi pour les résultats ARM32 : ne pas confondre un test de packages armhf sous Linux, un Android amorcé et une installation Alpine réussie par NEMESIS. Les sections suivantes sont des instantanés historiques.
 
 État au 13 novembre 2026. NEMESIS Android **v1.0.0 est publiée** sur GitHub. La beta.9 est l’ancienne release. Aucun secret, token, cookie ou keystore privé ne doit être ajouté au dépôt.
 
