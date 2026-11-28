@@ -15,15 +15,23 @@ object AutomationScheduler {
     @Volatile private var app:Context?=null
     @JvmStatic fun init(context:Context){app=context.applicationContext}
 
+    private fun alarmIntent(c:Context,id:String,legacy:Boolean=false)=Intent(c,AutomationReceiver::class.java).setAction("com.nemesis.apk.AUTOMATION_DUE").putExtra("automation_id",id).apply {
+        if(!legacy)data=android.net.Uri.Builder().scheme("nemesis").authority("automation").appendPath(id).build()
+    }
+    private fun remove(c:Context,id:String,legacy:Boolean){
+        val pi=PendingIntent.getBroadcast(c,requestCode(id),alarmIntent(c,id,legacy),PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)?:return
+        c.getSystemService(AlarmManager::class.java).cancel(pi);pi.cancel()
+    }
     @JvmStatic fun schedule(id:String, atMillis:Long, repeat:String):Boolean {
         val context=app?:return false
         if(id.isBlank() || repeat !in setOf("none","daily","weekly")) return false
         return try {
-            val intent=Intent(context,AutomationReceiver::class.java).setAction("com.nemesis.apk.AUTOMATION_DUE").putExtra("automation_id",id)
+            val intent=alarmIntent(context,id)
             val pending=PendingIntent.getBroadcast(context,requestCode(id),intent,PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
             val alarm=context.getSystemService(AlarmManager::class.java)
             try { alarm.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,atMillis,pending) }
             catch (_:SecurityException) { alarm.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP,atMillis,pending) }
+            remove(context,id,true) // migrate the old hash-only identity after the replacement is scheduled
             context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().putString(id,JSONObject().put("at",atMillis).put("repeat",repeat).toString()).apply()
             true
         } catch (_:Exception){false}
@@ -32,9 +40,7 @@ object AutomationScheduler {
     @JvmStatic fun cancel(id:String):Boolean {
         val context=app?:return false
         return try {
-            val intent=Intent(context,AutomationReceiver::class.java).setAction("com.nemesis.apk.AUTOMATION_DUE").putExtra("automation_id",id)
-            val pending=PendingIntent.getBroadcast(context,requestCode(id),intent,PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE)
-            if(pending!=null){context.getSystemService(AlarmManager::class.java).cancel(pending);pending.cancel()}
+            remove(context,id,false);remove(context,id,true)
             context.getSharedPreferences(PREFS,Context.MODE_PRIVATE).edit().remove(id).apply();true
         }catch(_:Exception){false}
     }

@@ -1,6 +1,14 @@
 # Contexte de reprise — NEMESIS Android
 
+## Correctif v0.1.0-beta.16.1 — 28 novembre 2026
+
+Le correctif vise `main` et ne remplace pas le tag universel `v0.1.0-beta.16`. Trois APK release par architecture (code 20, API 26 minimum), certificat identique à celui de beta.16. Sources et assets de NemApi comparés au tag précédent ; le démarrage, la sélection et la reprise du moteur intégré ont été testés hors ligne avec l’APK Intel. La [fiche de validation](docs/VALIDATION-BETA16.1.md) fait foi pour les résultats ARM32 : ne pas confondre un test de packages armhf sous Linux, un Android amorcé et une installation Alpine réussie par NEMESIS. Les sections suivantes sont des instantanés historiques.
+
 État au 13 novembre 2026. NEMESIS Android **v1.0.0 est publiée** sur GitHub. La beta.9 est l’ancienne release. Aucun secret, token, cookie ou keystore privé ne doit être ajouté au dépôt.
+
+## État du build de travail du 28 novembre 2026 (non publié)
+
+Dans le Codespace 2 cœurs, le workspace en cours (`9f3ea44` + modifications locales) et l’AVD `nemesis-preview` portent le fil Agent/Code à bandes ancrées, le tiroir filtré par menu et le shell VM de démonstration (aucune liste de commandes). Voir [le comportement et les essais par version](docs/OUTILS-AGENT-CODE.md). L’APK debug a été installée par-dessus, sans effacer les discussions. La section de release ci-dessous est historique et n’est pas l’état de cette démo. Aucune publication de ces changements.
 
 ## Release v1.0.0
 

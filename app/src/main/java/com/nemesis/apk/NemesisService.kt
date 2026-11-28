@@ -25,7 +25,7 @@ class NemesisService : Service() {
     private val watchdog=object:Runnable {
         override fun run() {
             if (!isEnabled(applicationContext)) return
-            try { EmbeddedRuntime.start(applicationContext) }
+            try { AgentRuntimeBootstrap.prepareSelectedProvider(applicationContext) }
             catch(e:Throwable) { android.util.Log.e("NEMESIS", "NemApi indisponible, nouvelle tentative",e) }
             handler.postDelayed(this,15_000)
         }
@@ -81,7 +81,7 @@ class NemesisService : Service() {
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val close = PendingIntent.getService(this, 1, Intent(this,NemesisService::class.java).setAction(ACTION_CLOSE), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         val n = Notification.Builder(this, "nemesis_runtime").setContentTitle("NEMESIS actif")
-            .setContentText("NemApi est disponible pour les conversations et les tâches.")
+            .setContentText("NEMESIS est disponible pour les conversations et les tâches.")
             .setSmallIcon(android.R.drawable.stat_sys_download_done).setOngoing(true).setContentIntent(open)
             .addAction(Notification.Action.Builder(null,"Fermer",close).build()).build()
         startForeground(4101, n)

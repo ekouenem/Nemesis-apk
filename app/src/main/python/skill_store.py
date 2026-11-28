@@ -7,15 +7,15 @@ def _skill(root, name):
     root=Path(root).resolve()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', str(name)): raise ValueError('Nom de skill invalide')
     target=(root/str(name)).resolve()
-    if root not in target.parents or not (target/'SKILL.md').is_file(): raise ValueError('Skill introuvable')
+    if target.parent!=root or (root/str(name)).is_symlink() or (target/'SKILL.md').is_symlink() or not (target/'SKILL.md').is_file(): raise ValueError('Skill introuvable')
     return target
 
 
 def list_skills(root):
     root=Path(root); root.mkdir(parents=True,exist_ok=True); rows=[]
     for folder in sorted(root.iterdir()):
-        if not folder.is_dir() or folder.is_symlink() or not (folder/'SKILL.md').is_file(): continue
-        content=(folder/'SKILL.md').read_text(encoding='utf-8',errors='replace')
+        if not folder.is_dir() or folder.is_symlink() or (folder/'SKILL.md').is_symlink() or not (folder/'SKILL.md').is_file(): continue
+        with (folder/'SKILL.md').open(encoding='utf-8',errors='replace') as f: content=f.read(24000)
         m=re.search(r'^description:\s*(.*)$',content,re.M)
         description=(m.group(1).strip().strip('"\'') if m else '')
         rows.append({'name':folder.name,'description':description})

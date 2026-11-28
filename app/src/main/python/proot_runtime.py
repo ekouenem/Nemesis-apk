@@ -60,6 +60,9 @@ _INSTALL_PROGRESS = {}
 _INSTALL_PROGRESS_LOCK = threading.RLock()
 
 
+import linux_volume
+
+
 def _set_install_progress(distro, phase, percent, detail="", **extra):
     state={"success":phase != "error", "id":distro, "phase":phase,
            "percent":max(0,min(100,int(percent))), "detail":str(detail)[:300], **extra}
@@ -128,6 +131,11 @@ def _is_ready(path, version):
         return False
 
 
+def installed(distro):
+    try:return _is_ready(_target_path(distro),SPECS[distro]['version'])
+    except (KeyError,ValueError,OSError):return False
+
+
 def _installed_size(path):
     total = 0
     try:
@@ -167,6 +175,41 @@ def _mark_toolchain_ready(path):
     except (OSError, IndexError): pass
 
 
+def _resumable_root(path):
+    # A guest absolute symlink is NOT a path on Android (/bin/sh -> /bin/busybox on Alpine).
+    from collections import deque
+    base=Path(path)
+    if base.is_symlink() or not base.is_dir() or (base/'etc').is_symlink() or not (base/'etc').is_dir():return False
+    parts=deque(('bin','sh'));here=[];hops=0
+    try:
+        while parts:
+            item=parts.popleft()
+            if item in ('','/','.'):continue
+            if item=='..':
+                if not here:return False
+                here.pop();continue
+            at=base.joinpath(*here,item)
+            if at.is_symlink():
+                hops+=1
+                if hops>40:return False
+                dest=os.readlink(at)
+                if dest.startswith('/'):here=[]
+                parts.extendleft(reversed(dest.split('/')))
+            else:here.append(item)
+        return base.joinpath(*here).is_file()
+    except OSError:return False
+
+
+def _native_abi(lib, fallback=''):
+    # Identify the ELF the application will actually execute, not the first ABI advertised by the phone.
+    try:
+        with Path(lib).open('rb') as f:h=f.read(20)
+        if len(h)==20 and h[:4]==bytes((127,69,76,70)) and h[5]==1:
+            return {(1,40):'armeabi-v7a',(2,183):'arm64-v8a',(1,3):'x86',(2,62):'x86_64'}[(h[4],int.from_bytes(h[18:20],'little'))]
+    except (OSError,KeyError):pass
+    return str(fallback)
+
+
 def _activate_rootfs(staging, target):
     """Atomically activate a completed rootfs without replacing an existing target."""
     staging = Path(staging)
@@ -177,14 +220,16 @@ def _activate_rootfs(staging, target):
             "Le staging reste disponible pour diagnostic ou reprise.")
     # renameat2(RENAME_NOREPLACE) closes the check/rename race. Fail closed if
     # the Android kernel/libc does not support the no-replace operation.
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = libc.renameat2
-    except (AttributeError, OSError) as exc:
-        raise RuntimeError("Activation atomique sans remplacement non disponible ; staging conservé.") from exc
-    renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    renameat2.restype = ctypes.c_int
-    result = renameat2(-100, os.fsencode(str(staging)), -100, os.fsencode(str(target)), 1)
+    libc=ctypes.CDLL(None,use_errno=True);args=(-100,os.fsencode(str(staging)),-100,os.fsencode(str(target)),1)
+    types=[ctypes.c_int,ctypes.c_char_p,ctypes.c_int,ctypes.c_char_p,ctypes.c_uint]
+    if hasattr(libc,'renameat2'):
+        rename=libc.renameat2;rename.argtypes=types;rename.restype=ctypes.c_int;result=rename(*args)
+    else:
+        # Old Android bionic does not export the wrapper even when its kernel implements it.
+        # /proc/self/exe identifies the calling process ABI (not uname on a 64-bit kernel).
+        nr={'armeabi-v7a':382,'arm64-v8a':276,'x86':353,'x86_64':316}.get(_native_abi('/proc/self/exe'))
+        if nr is None or not hasattr(libc,'syscall'):raise RuntimeError('Activation atomique indisponible ; staging conservé.')
+        call=libc.syscall;call.argtypes=[ctypes.c_long]+types;call.restype=ctypes.c_long;result=call(nr,*args)
     if result != 0:
         error = ctypes.get_errno()
         if error == errno.EEXIST:
@@ -620,10 +665,13 @@ def _bootstrap_tools(distro, guest, progress=None):
     tmp = base_tmp / ("bootstrap-" + str(distro))
     tmp.mkdir(parents=True, exist_ok=True)
     resolver = guest / "etc/resolv.conf"
-    try: resolver.unlink()
-    except FileNotFoundError: pass
-    dns = [x.strip() for x in _DNS_SERVERS.split(",") if x.strip()]
-    if dns: resolver.write_text("".join("nameserver " + x + "\n" for x in dns), encoding="ascii")
+    dns=[]
+    for raw in _DNS_SERVERS.split(','):
+        try:dns.append(str(ipaddress.ip_address(raw.strip())))
+        except ValueError:pass
+    if dns:
+        if resolver.is_symlink():resolver.unlink()
+        resolver.write_text(''.join('nameserver '+v+'\n' for v in dns),encoding='ascii')
     env = _proot_env(libs, tmp)
     if distro == "alpine":
         create_user="(id nemesis >/dev/null 2>&1 || adduser -D -s /bin/sh -h /home nemesis)"
@@ -638,15 +686,9 @@ def _bootstrap_tools(distro, guest, progress=None):
               "(grep -Fq '@includedir /etc/sudoers.d' /etc/sudoers || printf '\\n@includedir /etc/sudoers.d\\n' >> /etc/sudoers) && chmod 0440 /etc/sudoers && "
               "visudo -c >/dev/null")
     if distro == "alpine":
-        # HTTPS d'abord. En cas d'échec de vérification de certificat (erreur
-        # constatée sur certains appareils 32 bits), on rejoue une fois avec le
-        # miroir en HTTP : les paquets restent vérifiés par la SIGNATURE apk,
-        # seule l'authentification du transport est abandonnée. Le journal
-        # d'installation conserve les deux sorties.
-        alpine_packages = " ".join(PACKAGES["alpine"])
-        fallback = ("sed -i 's|https://|http://|g' /etc/apk/repositories && apk update")
-        command = ("(apk update || (" + fallback + ")) && apk add --no-cache " + alpine_packages +
-                   " && " + identity + " && rm -rf /var/cache/apk/*")
+        # Use Android's verified TLS for ARM32 downloads; apk itself still checks the signed index/packages.
+        # The temporary repository is private and loopback-only; never rewrite HTTPS mirrors to HTTP.
+        command = "apk{repository} update && apk{repository} add --no-cache " + " ".join(PACKAGES["alpine"]) + " && " + identity + " && rm -rf /var/cache/apk/*"
     elif distro == "debian":
         # Installation hors-ligne : les paquets ont été téléchargés par l'HÔTE
         # et déposés dans /var/cache/apt/archives. Le guest n'a plus de réseau
@@ -667,9 +709,22 @@ def _bootstrap_tools(distro, guest, progress=None):
     args = [str(libs / "libproot.so"), "-0", "-r", str(guest),
             "-b", "/dev/null", "-b", "/dev/zero", "-b", "/dev/urandom", "-b", "/dev/random",
             "-b", "/proc", "-b", "/sys", "-w", "/root", "/bin/sh", "-c", command]
-    completed = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                               timeout=1800, check=False)
+    import contextlib
+    transport=contextlib.nullcontext(None)
+    if distro=='alpine' and _ANDROID_ABI=='armeabi-v7a':
+        from alpine_install_transport import repositories
+        transport=repositories(guest,SPECS['alpine']['arches'][_ANDROID_ABI][0])
+    with transport as repo:
+        if distro=='alpine':
+            args[-1]=command.replace('{repository}',(' --repositories-file '+repo) if repo else '')
+        # Preserve apk's signed file modes/owners. --no-chown masked execute bits on armhf
+        # (sudo 04754 instead of 04755); do not change sudo permissions by hand to compensate.
+        # Do not let an inherited host proxy consume the guest's loopback-only mirror URL.
+        package_env={k:v for k,v in env.items() if k.lower() not in ('http_proxy','https_proxy','all_proxy')} if repo else env
+        completed = subprocess.run(args, env=package_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                   timeout=1800, check=False)
     output = completed.stdout.decode("utf-8", "replace")
+    if repo:output=re.sub(r'http://127\.0\.0\.1:[0-9]+/[a-f0-9]{32}/','[relais Alpine local]/',output)
     log_path = _append_log(distro, "packages", output)
     if completed.returncode != 0:
         # On conserve le DÉBUT de la sortie : les diagnostics de PRoot
@@ -722,7 +777,7 @@ def install(distro):
         archive_bytes = 0
         with _ROOTFS_LOCK:
             # ---- réutilisation d'un rootfs déjà extrait ----------------------
-            reusable = staging.exists() and (staging/"bin/sh").exists() and (staging/"etc").is_dir()
+            reusable = _resumable_root(staging)
             if reusable and (target.exists() or target.is_symlink()):
                 raise RuntimeError(
                     "Le rootfs cible et le staging de reprise existent tous deux ; "
@@ -731,7 +786,7 @@ def install(distro):
                 if target.exists() or target.is_symlink():
                     # Un rootfs extrait mais jamais finalisé est repris plutôt
                     # que rejeté : l'utilisateur n'a plus à le supprimer à la main.
-                    if target.is_dir() and (target/"bin/sh").exists() and (target/"etc").is_dir():
+                    if _resumable_root(target):
                         _set_install_progress(distro,"packages",70,"Rootfs déjà téléchargé : reprise de la configuration…")
                         _bootstrap_tools(distro,target,lambda phase,p,detail:_set_install_progress(distro,phase,p,detail))
                         (target/".nemesis-rootfs-ready").write_text(
@@ -741,6 +796,8 @@ def install(distro):
                         _set_install_progress(distro,"complete",100,"Installation reprise et terminée.")
                         return _data(result)
                     raise ValueError("Installation existante incomplète; fichiers conservés. Supprimez cette distribution puis réessayez.")
+                if staging.exists() or staging.is_symlink():
+                    raise ValueError("Staging incomplet conservé : déplacez-le après inspection avant de recommencer.")
                 url, filename = _archive_url(distro, spec, arch)
                 partial = base / (filename + ".part")
                 request = urllib.request.Request(url, headers={"User-Agent": "NEMESIS-Android/PRoot", "Accept-Encoding":"identity"})
@@ -767,8 +824,6 @@ def install(distro):
                     percent=54+int(19*done/max(1,total))
                     _set_install_progress(distro,"extract",percent,"Extraction sécurisée : %d / %d entrées"%(done,total))
                 _set_install_progress(distro,"extract",53,"Extraction sécurisée du rootfs…")
-                if staging.exists():
-                    shutil.rmtree(staging, ignore_errors=True)
                 _extract_archive(partial,staging,spec["strip"],spec["mode"],extraction_progress)
                 try: partial.unlink()
                 except OSError: pass
@@ -851,6 +906,13 @@ def remove(distro):
         return _data({"success": False, "error": str(exc)[:300]})
 
 
+def _skills_bind(guest):
+    directory=guest/'opt'/'nemesis'/'skills'
+    if directory.resolve()!=guest.resolve()/'opt'/'nemesis'/'skills':raise ValueError('Destination des skills non sûre dans Linux')
+    directory.mkdir(parents=True,exist_ok=True)
+    return str(linux_volume.bucket(_FILES_DIR,'Skills'))+':/opt/nemesis/skills'
+
+
 def execute(command, timeout_seconds=120, workspace="", distro="alpine"):
     try:
         if not command or not str(command).strip():
@@ -883,7 +945,7 @@ def execute(command, timeout_seconds=120, workspace="", distro="alpine"):
             pass
         dns = [x.strip() for x in _DNS_SERVERS.split(",") if x.strip()]
         resolver.write_text("".join("nameserver " + x + "\n" for x in dns), encoding="ascii")
-        host_workspace = Path(workspace).resolve() if workspace else Path(_FILES_DIR) / "workspace"
+        host_workspace = linux_volume.mount(_FILES_DIR,workspace)
         host_workspace.mkdir(parents=True, exist_ok=True)
         (guest / "workspace").mkdir(exist_ok=True)
         env = os.environ.copy()
@@ -892,7 +954,7 @@ def execute(command, timeout_seconds=120, workspace="", distro="alpine"):
                     "HOME": "/root", "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"})
         args = [str(libs / "libproot.so"), "-0", "-r", str(guest),
                 "-b", "/dev/null", "-b", "/dev/zero", "-b", "/dev/urandom", "-b", "/dev/random",
-                "-b", str(host_workspace) + ":/workspace", "-w", "/workspace", "/bin/sh", "-c", str(command)]
+                "-b", _skills_bind(guest), "-b", str(host_workspace) + ":/workspace", "-w", "/workspace", "/bin/sh", "-c", 'if [ -x /bin/bash ]; then exec /bin/bash -c "$1"; else exec /bin/sh -c "$1"; fi', "nemesis-shell", str(command)]
         completed = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    timeout=max(1, min(int(timeout_seconds), 600)), check=False)
         output = completed.stdout.decode("utf-8", "replace")[:512 * 1024]
@@ -937,7 +999,7 @@ def guest_path(distro, remote_path, workspace=""):
         raise ValueError("Ce chemin système ne peut pas être exporté")
     guest_root = guest.resolve()
     if path == Path("/workspace") or Path("/workspace") in path.parents:
-        root = Path(workspace).resolve() if workspace else (Path(_FILES_DIR) / "workspace").resolve()
+        root = linux_volume.mount(_FILES_DIR,workspace)
         target = (root / path.relative_to("/workspace")).resolve()
         if target != root and root not in target.parents:
             raise ValueError("Chemin hors de l'espace de travail")
@@ -956,9 +1018,11 @@ def export_file(distro, remote_path, destination, workspace=""):
     size = source.stat().st_size
     if size > 100 * 1024 * 1024:
         raise ValueError("Fichier limité à 100 Mo")
-    target = Path(destination)
+    target = Path(destination).resolve()
+    root = linux_volume.mount(_FILES_DIR,workspace)
+    if root not in target.parents:raise ValueError("Destination hors workspace Linux")
     target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(source, target)
+    if source!=target:shutil.copyfile(source, target)
     return {"success": True, "path": str(target), "size": size, "executor": "proot"}
 
 
@@ -989,14 +1053,14 @@ def terminal_start(distro, workspace="", columns=80, rows=24):
         except FileNotFoundError: pass
         dns=[x.strip() for x in _DNS_SERVERS.split(",") if x.strip()]
         resolver.write_text("".join("nameserver "+x+"\n" for x in dns),encoding="ascii")
-        host_workspace=Path(workspace).resolve() if workspace else Path(_FILES_DIR)/"terminal-workspace"
+        host_workspace=linux_volume.mount(_FILES_DIR,workspace)
         host_workspace.mkdir(parents=True,exist_ok=True); (guest/"workspace").mkdir(exist_ok=True)
         env=os.environ.copy(); env.update({"PROOT_LOADER":str(libs/"proot-loader"),"PROOT_TMP_DIR":str(tmp),"PROOT_NO_SECCOMP":"1",
             "LD_LIBRARY_PATH":str(libs)+":"+str(native_dir),"TMPDIR":str(tmp),"HOME":"/root",
             "PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "TERM":"xterm-256color","COLORTERM":"truecolor"})
         args=[str(libs/"libproot.so"),"-0","-r",str(guest),"-b","/dev/null","-b","/dev/zero",
-            "-b","/dev/urandom","-b","/dev/random","-b",str(host_workspace)+":/workspace",
+            "-b","/dev/urandom","-b","/dev/random","-b",_skills_bind(guest),"-b",str(host_workspace)+":/workspace",
             "-w","/workspace","/bin/sh","-i"]
         master,slave=pty.openpty()
         winsize=struct.pack("HHHH",max(2,int(rows)),max(2,int(columns)),0,0)
@@ -1130,14 +1194,13 @@ def preview_start(session_id,workspace,path,command,port,distro):
     key=str(session_id or "").strip();cmd=str(command or "").strip();distro=str(distro or "").strip().lower()
     try: port=int(port)
     except (TypeError,ValueError): return _data({"success":False,"error":"Port numérique requis"})
-    if not key or not cmd or len(cmd)>2000 or any((ord(c)<32 and c not in "\\n\\t") for c in cmd): return _data({"success":False,"error":"Commande d’aperçu invalide"})
+    if not key or not cmd or len(cmd)>2000 or any((ord(c)<32 and c not in "\n\t\r") for c in cmd): return _data({"success":False,"error":"Commande d’aperçu invalide"})
     if not 1024<=port<=65535: return _data({"success":False,"error":"Port attendu entre 1 024 et 65 535"})
     if distro not in DISTRIBUTIONS: return _data({"success":False,"error":"L’aperçu local nécessite Alpine ou Debian; SSH distant n’est pas encore relayé dans l’app"})
     try:
         distro,spec,_=_spec(distro);guest=_target_path(distro)
         if not _is_ready(guest,spec["version"]): raise ValueError("Installez d’abord l’environnement Linux")
-        if not _toolchain_ready(guest): raise ValueError("Installez les outils Git/Python/Node de l’environnement avant l’aperçu")
-        root=Path(workspace).resolve();target=(root/str(path or ".")).resolve()
+        root=linux_volume.mount(_FILES_DIR,workspace);target=(root/str(path or ".")).resolve()
         if target!=root and root not in target.parents: raise ValueError("Dossier hors workspace interdit")
         if not target.is_dir(): raise ValueError("Dossier de projet introuvable")
         relative=target.relative_to(root).as_posix();guest_work="/workspace" if relative=="." else "/workspace/"+relative
@@ -1165,7 +1228,7 @@ def preview_start(session_id,workspace,path,command,port,distro):
         if dns: resolver.write_text("".join("nameserver "+x+"\n" for x in dns),encoding="ascii")
         env=os.environ.copy();env.update({"PROOT_LOADER":str(libs/"proot-loader"),"PROOT_TMP_DIR":str(tmp),"PROOT_NO_SECCOMP":"1","LD_LIBRARY_PATH":str(libs)+":"+str(native),"TMPDIR":str(tmp),"HOME":"/root","PATH":"/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin","HOST":"127.0.0.1","HOSTNAME":"127.0.0.1","PORT":str(port),"VITE_HOST":"127.0.0.1","NEMESIS_PREVIEW_PORT":str(port)})
         shell="export HOST=127.0.0.1 HOSTNAME=127.0.0.1 PORT=%d VITE_HOST=127.0.0.1 NEMESIS_PREVIEW_PORT=%d; cd %s && %s"%(port,port,shlex.quote(guest_work),cmd)
-        args=[str(libs/"libproot.so"),"-0","-r",str(guest),"-b","/dev/null","-b","/dev/zero","-b","/dev/urandom","-b","/dev/random","-b","/proc","-b","/sys","-b",str(root)+":/workspace","-w",guest_work,"/bin/sh","-c",shell]
+        args=[str(libs/"libproot.so"),"-0","-r",str(guest),"-b","/dev/null","-b","/dev/zero","-b","/dev/urandom","-b","/dev/random","-b","/proc","-b","/sys","-b",_skills_bind(guest),"-b",str(root)+":/workspace","-w",guest_work,"/bin/sh","-c",shell]
         process=subprocess.Popen(args,env=env,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True,start_new_session=True)
         deadline=time.monotonic()+45
         ready=False
@@ -1190,5 +1253,5 @@ def configure(files_dir, native_lib_dir, android_abi, dns_servers=""):
     global _FILES_DIR, _NATIVE_LIB_DIR, _ANDROID_ABI, _DNS_SERVERS
     _FILES_DIR = str(files_dir)
     _NATIVE_LIB_DIR = str(native_lib_dir)
-    _ANDROID_ABI = str(android_abi)
+    _ANDROID_ABI = _native_abi(Path(native_lib_dir)/"libproot.so",android_abi)
     _DNS_SERVERS = str(dns_servers)

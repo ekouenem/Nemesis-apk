@@ -34,14 +34,10 @@ _HEADERS = {'User-Agent': 'NEMESIS-Android/0.1 (+https://github.com/ekouenem/Nem
 _LIMIT = 1024 * 1024
 
 def _get(url):
-    req = urllib.request.Request(url, headers=_HEADERS)
-    with urllib.request.urlopen(req, timeout=12) as resp:
-        status = getattr(resp, 'status', 200)
-        raw = resp.read(_LIMIT + 1)
-        if len(raw) > _LIMIT: raise RuntimeError('Réponse trop volumineuse')
-        if status == 202 or b'anomaly-modal' in raw.lower():
-            raise RuntimeError('Vérification anti-robot demandée')
-        return raw
+    from web_documents import _document
+    _,raw,_,_,_=_document(url,limit=_LIMIT)
+    if b'anomaly-modal' in raw.lower(): raise RuntimeError('Vérification anti-robot demandée')
+    return raw
 
 def _clean(value):
     return html.unescape(re.sub(r'<[^>]*>', '', value or '')).strip()
@@ -112,7 +108,7 @@ def web_search(input: WebSearchInput) -> WebSearchResult:
     errors=[]; results=[]; seen=set()
     # Wikipedia's own API supplies useful French-language references; Bing RSS
     # supplies general web pages. Do not treat one source as an exhaustive search.
-    for name,provider,quota in (('Wikipédia',_wiki_search,min(maximum,2)),('Bing',_bing_rss_search,maximum),('DuckDuckGo',_ddg_html_search,maximum)):
+    for name,provider,quota in (('Bing',_bing_rss_search,maximum),('Wikipédia',_wiki_search,min(maximum,3)),('DuckDuckGo',_ddg_html_search,maximum)):
         if len(results)>=maximum: break
         # DuckDuckGo is a fallback only if neither endpoint yielded a result.
         if name=='DuckDuckGo' and results: break

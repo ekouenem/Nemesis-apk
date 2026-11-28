@@ -21,25 +21,29 @@ android {
         minSdk 26
         targetSdk 28
         ndk { abiFilters(*nemesisAbiFilters) }
-        versionCode 19
-        versionName '0.1.0-beta.16'
+        versionCode 20
+        versionName '0.1.0-beta.16.1'
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
+    testBuildType project.findProperty('nemesisTestBuildType')?.toString() ?: 'debug'
     buildTypes {
         // Preserve the sideload update identity used by beta.9; this is not a production key.
         release { signingConfig signingConfigs.debug }
     }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = '17' }
-    // GitHub sideload: retain targetSdk 28 for the existing /sdcard/Nemesis storage contract.
-    // Google Play distribution needs a separate storage migration and target SDK upgrade.
+    // Keep the working sideload build compatible with the embedded runtime.
+    // Linux volumes and explicit document exports do not need legacy storage permissions.
     lint { disable 'ExpiredTargetSdkVersion' }
     packagingOptions { jniLibs { useLegacyPackaging true } }
 }
 chaquopy {
     defaultConfig {
         version = '3.11'
-        pip { install 'requests==2.32.4' }
+        pip {
+            install 'requests==2.32.4'
+            install rootProject.file('third_party/python/pypdf-7.2.0-py3-none-any.whl').absolutePath
+        }
     }
 }
 dependencies {

@@ -4,7 +4,10 @@ from unittest.mock import patch, Mock
 import mobile_agent as m
 
 class MobileTests(unittest.TestCase):
-    def setUp(self): self.temp = tempfile.TemporaryDirectory(); m.configure(self.temp.name)
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(); m.configure(self.temp.name)
+        # Model an installed local Linux volume; shell execution itself still requires a real guest.
+        installed=patch.object(m.proot_runtime,'installed',side_effect=lambda env: env=='alpine');installed.start();self.addCleanup(installed.stop)
     def tearDown(self): self.temp.cleanup()
     def test_sessions_are_persistent_and_distinct(self):
         a = json.loads(m.create_session('chat'))['id']; b = json.loads(m.create_session('code'))['id']
@@ -20,7 +23,7 @@ class MobileTests(unittest.TestCase):
         pid=project['id']
         root=Path(m.project_root(pid))
         self.assertTrue(root.is_dir())
-        self.assertEqual(root.parent,Path(self.temp.name).resolve()/'project-workspaces')
+        self.assertEqual(root.parent,Path(self.temp.name).resolve()/'nemesis-linux'/'volumes'/'Projects')
         created=json.loads(m.create_session('code',pid))
         self.assertTrue(created['ok'],created)
         sid=created['id']
@@ -62,10 +65,11 @@ class MobileTests(unittest.TestCase):
         sid=json.loads(m.create_session('code',project['id']))['id']
         with m._db() as db: db.execute("INSERT OR REPLACE INTO preferences(key,value) VALUES('execution_environment','alpine')")
         prompt=m._system_prompt('code',sid)
-        self.assertIn('nom d’hôte du rootfs NEMESIS est `nemesis`',prompt)
-        self.assertIn('mot de passe par défaut',prompt)
-        self.assertIn('nemesis123',prompt)
-        self.assertIn('ne doit jamais être envoyé à un hôte SSH',prompt)
+        self.assertIn('NEMESIS Code',prompt)
+        self.assertIn('Compte local',prompt)
+        self.assertIn('runtime_info',prompt)
+        self.assertIn('/workspace',prompt)
+        self.assertNotIn('nemesis123',prompt)  # Even a local default credential is not a model instruction.
 
     def test_startup_removes_only_the_untouched_preview_and_preserves_user_sessions(self):
         import time, uuid
@@ -184,7 +188,8 @@ class MobileTests(unittest.TestCase):
         shared=Path(self.temp.name)/'external'/'NEMESIS'
         m.configure(self.temp.name,8090,'',str(shared))
         a=json.loads(m.create_session('work'))['id']; b=json.loads(m.create_session('code'))['id']; c=json.loads(m.create_session('work'))['id']
-        for mode in ('Work','Code'): self.assertTrue((shared/mode).is_dir())
+        self.assertFalse(shared.exists())
+        for mode in ('Work','Code'): self.assertTrue((Path(self.temp.name)/'nemesis-linux'/'volumes'/mode).is_dir())
         self.assertTrue(m._tool('write_file',{'path':'note.txt','content':'work'},a)['success'])
         self.assertTrue(m._tool('write_file',{'path':'note.txt','content':'code'},b)['success'])
         self.assertEqual((Path(m.workspace_root(a))/'note.txt').read_text(),'work')
@@ -241,7 +246,7 @@ class MobileTests(unittest.TestCase):
         public = (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('93.184.216.34',443))
         private = (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('127.0.0.1',443))
         for addresses in ([private], [public, private]):
-            with patch.object(m.socket, 'getaddrinfo', return_value=addresses):
+            with patch.object(m.web_documents.socket, 'getaddrinfo', return_value=addresses):
                 self.assertFalse(m._tool('web_fetch', {'url':'https://example.com/'})['success'])
         self.assertFalse(m._tool('web_fetch', {'url':'http://example.com/'})['success'])
         self.assertFalse(m._tool('web_fetch', {'url':'https://example.com:8080/'})['success'])
@@ -250,9 +255,9 @@ class MobileTests(unittest.TestCase):
         sock = Mock()
         sock.makefile.return_value = io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK')
         context = Mock(); context.wrap_socket.return_value = sock
-        with patch.object(m.socket, 'getaddrinfo', return_value=addresses) as dns, \
-             patch.object(m.socket, 'socket', return_value=sock), \
-             patch.object(m.ssl, 'create_default_context', return_value=context):
+        with patch.object(m.web_documents.socket, 'getaddrinfo', return_value=addresses) as dns, \
+             patch.object(m.web_documents.socket, 'socket', return_value=sock), \
+             patch.object(m.web_documents.ssl, 'create_default_context', return_value=context):
             result = m._tool('web_fetch', {'url':'https://example.com/path'})
         self.assertEqual(result.get('content'), 'OK')
         dns.assert_called_once(); sock.connect.assert_called_once_with(('93.184.216.34',443))
@@ -269,15 +274,12 @@ class MobileTests(unittest.TestCase):
         self.assertTrue(result['success']); bridge.execute.assert_called_once()
 
     def test_sftp_tool_stays_in_session_workspace(self):
-        import sys, types
-        shared=Path(self.temp.name)/'shared'; m.configure(self.temp.name,8090,'',str(shared))
         sid=json.loads(m.create_session('work'))['id']
-        bridge=Mock(); bridge.download.return_value=json.dumps({'success':True,'size':7})
-        with patch.dict(sys.modules, {'java':types.SimpleNamespace(jclass=Mock(return_value=bridge))}):
-            result=m._tool('download_file',{'remote_path':'/workspace/result.pdf','path':'docs/result.pdf'},sid)
-            denied=m._tool('download_file',{'remote_path':'/workspace/result.pdf','path':'../escape'},sid)
-        self.assertTrue(result['success']);self.assertEqual(result['path'],'docs/result.pdf')
-        self.assertFalse(denied['success']); bridge.download.assert_called_once()
+        with patch.object(m,'_active_environment',return_value='ssh'), patch.object(m,'_sftp',return_value={'success':True,'path':'docs/result.pdf'}) as remote:
+            result=m._tool('download_file',{'remote_path':'/root/result.pdf','path':'docs/result.pdf'},sid)
+            denied=m._tool('download_file',{'remote_path':'/root/result.pdf','path':'../escape'},sid)
+        self.assertTrue(result['success']); self.assertFalse(denied['success']);remote.assert_called_once_with('session-'+sid,'download_file',{'remote_path':'/root/result.pdf','path':'docs/result.pdf'})
+        self.assertFalse(Path(m.workspace_root(sid)).exists())
 
     def test_ssh_rejects_unsafe_command_encoding(self):
         self.assertFalse(m._tool('bash', {'command':'echo ok\u202eevil'})['success'])
@@ -508,7 +510,7 @@ class MobileTests(unittest.TestCase):
         m.configure(self.temp.name); self.assertEqual(len(json.loads(m.list_memory())),1)
         m.save_preferences('',False); self.assertNotIn('Préfère des réponses courtes',m._system_prompt('chat'))
     def test_code_file_tools_and_protection(self):
-        ws=Path(self.temp.name)/'workspace'; (ws/'a.py').write_text('alpha\nbeta\n')
+        ws=Path(m.workspace_root()); (ws/'a.py').write_text('alpha\nbeta\n')
         self.assertIn('a.py',m._tool('glob',{'pattern':'*.py'})['files'])
         self.assertIn('a.py:2',m._tool('grep',{'pattern':'beta'})['matches'][0])
         self.assertTrue(m._tool('append',{'path':'a.py','content':'gamma'})['success'])
@@ -567,7 +569,8 @@ class MobileTests(unittest.TestCase):
                 command=calls[0][-1]
                 self.assertIn('sudo -S',calls[1][-1])
                 if distro=='alpine':
-                    self.assertIn("(apk update || (sed -i 's|https://|http://|g' /etc/apk/repositories && apk update))",command)
+                    self.assertIn("apk update && apk add --no-cache",command)
+                    self.assertNotIn("|http://",command)
                     self.assertIn('apk add --no-cache',command)
                     self.assertIn('adduser -D -s /bin/sh -h /home nemesis',command)
                     self.assertNotIn(' zip ',command)
@@ -791,9 +794,9 @@ class MobileTests(unittest.TestCase):
     def test_proot_download_maps_guest_paths(self):
         import proot_runtime as runtime
         with tempfile.TemporaryDirectory() as tmp:
-            workspace=Path(tmp)/'workspace'; workspace.mkdir()
+            workspace=m.linux_volume.bucket(tmp,'General')
             guest=Path(tmp)/'rootfs'; (guest/'root').mkdir(parents=True); (guest/'root'/'out.pdf').write_bytes(b'pdf')
-            with patch.object(runtime,'_spec',return_value=('alpine',{'version':'v'},('x86',''))), \
+            with patch.object(runtime,'_FILES_DIR',tmp), patch.object(runtime,'_spec',return_value=('alpine',{'version':'v'},('x86',''))), \
                  patch.object(runtime,'_target_path',return_value=guest), \
                  patch.object(runtime,'_is_ready',return_value=True):
                 self.assertEqual(runtime.guest_path('alpine','/root/out.pdf',str(workspace)),(guest/'root'/'out.pdf'))

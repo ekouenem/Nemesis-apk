@@ -12,7 +12,6 @@ import android.os.IBinder
 import android.os.Handler
 import android.os.Looper
 import com.chaquo.python.Python
-import com.nemap.android.web.WebViewHost
 import org.json.JSONObject
 import java.util.concurrent.Executors
 
@@ -20,13 +19,14 @@ import java.util.concurrent.Executors
 class AutomationExecutionService:Service(){
     private val worker=Executors.newSingleThreadExecutor()
     private val main=Handler(Looper.getMainLooper())
+    private val activeStarts=mutableSetOf<Int>() // main looper only
     override fun onBind(intent:Intent?):IBinder?=null
     override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int{
         val id=intent?.getStringExtra("automation_id")?.takeIf{it.isNotBlank()}
-        if(id==null){stopSelf(startId);return START_NOT_STICKY}
+        if(id==null){if(activeStarts.isEmpty())stopSelf();return START_NOT_STICKY}
+        activeStarts.add(startId)
         ensureChannel()
         startForeground(4301,notification("Automatisation en cours","NEMESIS exécute la tâche dans sa discussion.",null,false))
-        try{if(!WebViewHost.isCreated)WebViewHost.ensure(applicationContext)}catch(e:Exception){android.util.Log.w("NEMESIS-AUTO","WebView différée",e)}
         worker.execute{runAutomation(id,startId)}
         return START_NOT_STICKY
     }
@@ -43,12 +43,12 @@ class AutomationExecutionService:Service(){
             main.post{
                 val started=JobRunner.start(applicationContext,sid,prompt,"[]","Automatisation · $title",notifyCompletion=false) { ok,error ->
                     worker.execute{
-                        var detail=error.orEmpty()
+                        var detail=error.orEmpty();var recorded=ok
                         try{
                             val completed=JSONObject(module.callAttr("automation_complete",id,ok,detail).toString())
-                            if(!completed.optBoolean("success"))detail=completed.optString("error",detail)
-                        }catch(e:Exception){detail="Enregistrement du résultat impossible"}
-                        showResult(id,title,sid,ok,detail)
+                            if(!completed.optBoolean("success")){recorded=false;detail=completed.optString("error",detail)}
+                        }catch(e:Exception){recorded=false;detail="Enregistrement du résultat impossible"}
+                        showResult(id,title,sid,recorded,detail)
                         stopMain(startId)
                     }
                 }
@@ -79,7 +79,7 @@ class AutomationExecutionService:Service(){
         val text=if(ok)"Tâche terminée · résultat dans la discussion d’origine" else "Échec · ouvrez la discussion pour vérifier"
         getSystemService(NotificationManager::class.java).notify(AutomationSchedulerNotification.id(id),notification(if(ok)title else "Automatisation à vérifier",text,sid,false))
     }
-    private fun stopMain(startId:Int){main.post{stopForeground(true);stopSelf(startId)}}
+    private fun stopMain(startId:Int){main.post{activeStarts.remove(startId);if(activeStarts.isEmpty()){stopForeground(true);stopSelf()}}}
     private fun finishService(startId:Int)=stopMain(startId)
     override fun onDestroy(){worker.shutdown();super.onDestroy()}
     companion object{

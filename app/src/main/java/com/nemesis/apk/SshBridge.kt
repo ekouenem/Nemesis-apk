@@ -23,6 +23,7 @@ object SshBridge {
     private lateinit var app: Context
     private const val alias = "nemesis_ssh_password"
     fun init(context: Context) { app = context.applicationContext }
+    internal fun transferDirectory()=java.io.File(app.cacheDir,"nemesis-xfer").canonicalFile.apply{mkdirs()}
     private fun prefs() = app.getSharedPreferences("ssh_executor", Context.MODE_PRIVATE)
     fun details(): JSONObject = JSONObject().put("host",prefs().getString("host", ""))
         .put("port",prefs().getInt("port",22)).put("user",prefs().getString("user", ""))
@@ -119,7 +120,7 @@ object SshBridge {
     private val terminals = mutableMapOf<String, InteractiveTerminal>()
 
     /** Open a persistent SSH shell with a real xterm-compatible PTY. */
-    @Synchronized @JvmStatic fun terminalStart(columns: Int, rows: Int): String {
+    @Synchronized @JvmStatic fun terminalStart(columns: Int, rows: Int, slot:String="Terminal"): String {
         var session: com.jcraft.jsch.Session? = null
         var channel: com.jcraft.jsch.ChannelShell? = null
         return try {
@@ -133,6 +134,7 @@ object SshBridge {
             val input = channel.inputStream
             val output = channel.outputStream
             channel.connect(15_000)
+            output.write((SshVolume.shellDirectory(slot)+" || exit\n").toByteArray(Charsets.UTF_8)); output.flush()
             val id = java.util.UUID.randomUUID().toString()
             terminals[id] = InteractiveTerminal(session, channel, input, output)
             JSONObject().put("success", true).put("session_id", id).put("executor", "ssh")

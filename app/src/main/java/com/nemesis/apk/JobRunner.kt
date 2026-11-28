@@ -20,17 +20,26 @@ object JobRunner {
         private set
     @Volatile var lastError: String? = null
         private set
-    @Synchronized fun start(context: Context, id: String, text: String, attachments: String, previewText: String, notifyCompletion:Boolean=true, onComplete: ((Boolean,String?)->Unit)? = null): Boolean {
+    @Synchronized fun start(context: Context, id: String, text: String, attachments: String, previewText: String, notifyCompletion:Boolean=true, onUnsent:((String)->Unit)?=null, onComplete: ((Boolean,String?)->Unit)? = null): Boolean {
         if (busySession != null) return false
+        val route=InferenceStore.route(context) // one engine for the entire turn
         busySession = id; preview = previewText; lastError = null
         val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
         val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NEMESIS:task")
         try { lock.acquire() } catch (_: Exception) { }
         worker.execute {
+            var unsent=false
             try {
-                val result = JSONObject(Python.getInstance().getModule("mobile_agent").callAttr("send",id,text,attachments).toString())
-                if (!result.optBoolean("ok")) lastError = result.optString("error","Erreur")
-            } catch (e: Exception) { lastError = e.message ?: "Erreur pendant la tâche" }
+                val result = when(route.engine){
+                    InferenceStore.NEM -> JSONObject(Python.getInstance().getModule("mobile_agent").callAttr("send",id,text,attachments).toString())
+                    InferenceStore.TH -> {
+                        val key=try { InferenceStore.readKey(context,route.rev) } catch(e:Exception){unsent=true;throw e}
+                        JSONObject(Python.getInstance().getModule("tokenharbor_turn").callAttr("send",id,text,attachments,route.settings,key).toString())
+                    }
+                    else -> JSONObject().put("ok",false).put("not_submitted",true).put("error","Activez un moteur d’inférence dans les paramètres.")
+                }
+                unsent=result.optBoolean("not_submitted");if (!result.optBoolean("ok")) lastError = result.optString("error","Erreur")
+            } catch (e: Exception) { lastError = if(route.engine==InferenceStore.TH) "Requête TokenHarbor impossible. Vérifiez la clé et les réglages." else e.message ?: "Erreur pendant la tâche" }
             finally {
                 if(notifyCompletion) AppTaskNotifications.completed(context.applicationContext,id,lastError==null)
                 if (lock.isHeld) lock.release()
@@ -40,6 +49,7 @@ object JobRunner {
                     idleCallbacks.toList().also { idleCallbacks.clear() }
                 }
                 callbacks.forEach { callback -> main.post { callback() } }
+                if(unsent && error!=null) onUnsent?.let { cb -> main.post { cb(error) } }
                 onComplete?.let { callback -> main.post { callback(error==null,error) } }
             }
         }

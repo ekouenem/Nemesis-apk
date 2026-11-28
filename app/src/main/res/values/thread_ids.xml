@@ -1,0 +1,6 @@
+<resources>
+  <item type="id" name="sidebar_quick"/><item type="id" name="sidebar_history"/><item type="id" name="sidebar_tools"/>
+  <item type="id" name="sidebar_search"/><item type="id" name="sidebar_threads"/><item type="id" name="chat_input"/>
+  <item type="id" name="chat_timeline"/><item type="id" name="chat_title"/><item type="id" name="chat_live"/><item type="id" name="tool_detail"/>
+  <item type="id" name="activity_band"/>
+</resources>

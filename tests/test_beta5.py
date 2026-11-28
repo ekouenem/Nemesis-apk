@@ -8,6 +8,7 @@ class Beta5Tests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(); self.root=Path(self.tmp.name); self.shared=self.root/'Nemesis'
         m.configure(str(self.root/'private'),8090,'',str(self.shared))
+        installed=patch.object(m.proot_runtime,'installed',side_effect=lambda env: env=='alpine');installed.start();self.addCleanup(installed.stop)
     def tearDown(self): self.tmp.cleanup()
     def new(self,mode='work'): return json.loads(m.create_session(mode))['id']
     def test_search_rss_and_fallback(self):
@@ -24,8 +25,8 @@ class Beta5Tests(unittest.TestCase):
     def test_names_migrate_and_rename_without_overwrite(self):
         a,b=self.new(),self.new(); self.assertTrue(json.loads(m.rename_session(a,'Projet / Alpha'))['ok']); self.assertTrue(json.loads(m.rename_session(b,'Projet / Alpha'))['ok'])
         with m._db() as db: db.execute("UPDATE sessions SET workspace_name='',workspace_initialized=0 WHERE id IN (?,?)",(a,b))
-        legacy=self.shared/'Work'/a; legacy.mkdir(); (legacy/'note.txt').write_text('original')
-        occupied=self.shared/'Work'/'Projet Alpha'; occupied.mkdir(); (occupied/'other').write_text('untouched')
+        legacy=(self.root/'private'/'nemesis-linux'/'volumes'/'Work')/a; legacy.mkdir(); (legacy/'note.txt').write_text('original')
+        occupied=(self.root/'private'/'nemesis-linux'/'volumes'/'Work')/'Projet Alpha'; occupied.mkdir(); (occupied/'other').write_text('untouched')
         m.configure(str(self.root/'private'),8090,'',str(self.shared))
         first=Path(m.workspace_root(a)); second=Path(m.workspace_root(b))
         self.assertNotEqual(first,second); self.assertNotEqual(first,occupied); self.assertFalse(legacy.exists())
@@ -54,7 +55,7 @@ class Beta5Tests(unittest.TestCase):
         self.assertEqual(Path(m.workspace_root(sid)).name,'Fin'); self.assertEqual((Path(m.workspace_root(sid))/'important.txt').read_text(),'intact')
         self.assertEqual(json.loads(m.get_session(sid))['title'],'Fin')
     def test_remove_only_empty_legacy_uuid_session_folder(self):
-        sid=self.new(); legacy=self.shared/'Work'/sid; legacy.mkdir()
+        sid=self.new(); legacy=(self.root/'private'/'nemesis-linux'/'volumes'/'Work')/sid; legacy.mkdir()
         self.assertEqual(json.loads(m.list_files(sid)),[])
         self.assertFalse(legacy.exists()); self.assertFalse(Path(m.workspace_root(sid)).exists())
     def test_local_office_and_media_work_in_both_modes(self):

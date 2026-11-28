@@ -29,29 +29,25 @@ import java.io.File
 import java.util.UUID
 import android.Manifest
 import android.content.pm.PackageManager
-import android.os.Environment
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
 import com.google.android.gms.common.api.Scope
 import com.google.android.gms.common.api.ApiException
 
 class MainActivity : Activity() {
-    private val white = Color.rgb(255,255,255)
-    private val canvas = Color.rgb(250,252,254)
-    private val sidebar = Color.rgb(245,249,253)
-    private val pale = Color.rgb(233,246,255)
-    private val primary = Color.rgb(30,126,191)
-    private val strong = Color.rgb(19,40,60)
-    private val muted = Color.rgb(91,111,130)
-    private val line = Color.rgb(222,232,240)
-    private val danger = Color.rgb(160,52,51)
+    private val white=StudioDesign.surface; private val canvas=StudioDesign.paper; private val sidebar=StudioDesign.rail
+    private val pale=StudioDesign.tint; private val primary=StudioDesign.clay; private val strong=StudioDesign.ink
+    private val muted=StudioDesign.muted; private val line=StudioDesign.edge; private val danger=StudioDesign.error
     private val drafts = mutableMapOf<String,String>()
     private val attachments = mutableMapOf<String,MutableList<JSONObject>>()
     private var currentSession: String? = null
     private var currentMode = "work"
     private var newConversationMode = "work"
-    private var workspaceUploadSession: String? = null
-    private var projectUploadId: String? = null
+    private data class Place(val kind:String,val key:String,val env:String)
+    private var uploadPlace:Place?=null
+    private val transferDir get()=File(cacheDir,"nemesis-xfer").canonicalFile.apply{mkdirs()}
+    private fun temporary(file:File)=try{file.name.startsWith("ui-") && !java.nio.file.Files.isSymbolicLink(file.toPath()) && file.isFile && java.nio.file.Files.isSameFile(file.parentFile.toPath(),transferDir.toPath())}catch(_:Exception){false}
+
     private var currentProjectId: String? = null
     private val busy get() = JobRunner.busySession != null
     private val busySession get() = JobRunner.busySession
@@ -59,6 +55,10 @@ class MainActivity : Activity() {
     private var webHost: FrameLayout? = null
     private var screen = "home"
     private var drawer: View? = null
+    private var sidebarView:ConversationSidebar?=null
+    private val sidebarPositions=mutableMapOf<String,ConversationSidebar.Position>()
+    private var historySection="agent";private var historyProject:String?=null
+    private fun draftKey(mode:String,project:String?)="draft:$mode:${project.orEmpty()}"
     private var host = FrameLayoutPlaceholder()
     private lateinit var root: LinearLayout
     private var selectedFile: String? = null
@@ -69,6 +69,9 @@ class MainActivity : Activity() {
     private val chatLoader = java.util.concurrent.Executors.newFixedThreadPool(2)
     private var chatLoadSerial = 0L
     private var chatLoadingId: String? = null
+    private var activeTranscript:TranscriptScroll?=null
+    private var transcriptKey:String?=null
+    private var restoredPosition:TranscriptScroll.Position?=null
     private val historyVisible = mutableMapOf<String,Int>()
     private val py get() = Python.getInstance().getModule("mobile_agent")
     private fun dp(v: Int) = (v * resources.displayMetrics.density + .5f).toInt()
@@ -80,24 +83,27 @@ class MainActivity : Activity() {
 
     override fun onCreate(saved: Bundle?) {
         super.onCreate(saved)
+        selectedFile=saved?.getString("export");saved?.getString("uploadKind")?.let{uploadPlace=Place(it,saved.getString("uploadKey").orEmpty(),saved.getString("uploadEnv").orEmpty())}
+        transferDir.listFiles()?.filter{it.lastModified()<System.currentTimeMillis()-172800000L && it.path!=selectedFile && (temporary(it)||it.name.startsWith("reader-"))}?.forEach{it.delete()}
         PreviewBridge.init(this)
         NemesisService.setEnabled(applicationContext,true)
-        com.nemap.android.EmbeddedRuntime.start(applicationContext)
-        window.statusBarColor = white; window.navigationBarColor = white
+        AgentRuntimeBootstrap.prepareSelectedProvider(applicationContext)
+        window.statusBarColor = canvas; window.navigationBarColor = white
         window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         markdown = Markwon.builder(this).usePlugin(TablePlugin.create(this)).build()
         if (!Python.isStarted()) Python.start(AndroidPlatform(this))
         if (!busy) configureStorage()
-        if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE, Manifest.permission.WRITE_EXTERNAL_STORAGE), 501)
-        }
         if(android.os.Build.VERSION.SDK_INT>=33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)!=PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS),707)
         }
         SshBridge.init(this); AndroidComputerBridge.init(this); McpSecretBridge.init(this); GoogleWorkspaceBridge.init(this)
         AutomationScheduler.init(this)
+        saved?.getBundle("sidebarScopes")?.let{all->for(k in all.keySet()){val b=all.getBundle(k)?:continue;sidebarPositions[k]=ConversationSidebar.Position(b.getString("q").orEmpty(),b.getInt("n"),b.getInt("y"))}}
         val id = saved?.getString("session") ?: intent?.getStringExtra(AutomationExecutionService.EXTRA_SESSION)
-        if (id != null) { drafts[id] = saved?.getString("draft", "") ?: ""; showChat(id) } else showHome()
+        if(id!=null && saved?.containsKey("followEnd")==true){historyVisible[id]=saved.getInt("historyCount",20);restoredPosition=TranscriptScroll.Position(saved.getBoolean("followEnd"),saved.getLong("anchorId"),saved.getInt("anchorOffset"),saved.getInt("anchorY"))}
+        if(id!=null){drafts[id]=saved?.getString("draft").orEmpty();showChat(id)}else{
+            val mode=saved?.getString("draftMode")?:"work";val project=saved?.getString("draftProject");drafts[draftKey(mode,project)]=saved?.getString("draft").orEmpty();showHome(mode,project)
+        }
         try { py.callAttr("automation_reschedule_all") } catch (_:Exception) { }
         // Start after heavy Activity initialization so Android can dispatch the service promptly.
         android.os.Handler(android.os.Looper.getMainLooper()).post {
@@ -110,48 +116,24 @@ class MainActivity : Activity() {
         intent.getStringExtra(AutomationExecutionService.EXTRA_SESSION)?.let { showChat(it) }
     }
     override fun onSaveInstanceState(out: Bundle) {
+        if(screen=="chat" && currentSession!=null && transcriptKey==currentSession)activeTranscript?.mark()?.let{out.putBoolean("followEnd",it.follow);out.putLong("anchorId",it.message);out.putInt("anchorOffset",it.offset);out.putInt("anchorY",it.fallback);out.putInt("historyCount",historyVisible[currentSession]?:20)}
         currentSession?.let { out.putString("session", it); out.putString("draft", drafts[it] ?: "") }
+        if(screen=="chat"&&currentSession==null){out.putString("draftMode",currentMode);out.putString("draftProject",currentProjectId);out.putString("draft",drafts[draftKey(currentMode,currentProjectId)].orEmpty())}
+        out.putString("export",selectedFile);uploadPlace?.let{out.putString("uploadKind",it.kind);out.putString("uploadKey",it.key);out.putString("uploadEnv",it.env)}
+        sidebarView?.let{sidebarPositions[it.positionKey]=it.position()};out.putBundle("sidebarScopes",Bundle().apply{for((k,v) in sidebarPositions)putBundle(k,Bundle().apply{putString("q",v.query);putInt("n",v.first);putInt("y",v.offset)})})
         super.onSaveInstanceState(out)
     }
     private fun configureStorage() {
-        val hasStorage = checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
-        val shared = if (hasStorage) sharedNemesisDirectory().absolutePath else ""
         val activeDns = (getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
             .activeNetwork?.let { network -> (getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager)
                 .getLinkProperties(network)?.dnsServers.orEmpty().mapNotNull { it.hostAddress?.substringBefore('%') }
                 .joinToString(",") }.orEmpty()
-        py.callAttr("configure", filesDir.absolutePath, com.nemap.android.EmbeddedRuntime.port(), com.nemap.android.EmbeddedRuntime.token(), shared,
-            applicationInfo.nativeLibraryDir, android.os.Build.SUPPORTED_ABIS.first(), activeDns)
+        py.callAttr("configure", filesDir.absolutePath, com.nemap.android.EmbeddedRuntime.port(), com.nemap.android.EmbeddedRuntime.token(), "",
+            applicationInfo.nativeLibraryDir, AgentRuntimeBootstrap.processAbi(), activeDns)
         val skills = File(py.callAttr("skills_root").toString()); copyAssetTree("skills",skills)
     }
-    /** Migrate the old shared directory without replacing existing user files. */
-    private fun sharedNemesisDirectory(): File {
-        val storage=Environment.getExternalStorageDirectory()
-        val old=File(storage,"NEMESIS"); val target=File(storage,"Nemesis")
-        if(old.exists() && !target.exists() && old.renameTo(target)) return target
-        // Android shared storage may be case-insensitive: both names then resolve
-        // to the same inode even though the directory listing still says NEMESIS.
-        val listed=storage.listFiles()?.map { it.name } ?: emptyList()
-        if("NEMESIS" in listed && "Nemesis" !in listed && old.exists() && target.exists()) {
-            val same=try { val a=android.system.Os.stat(old.path); val b=android.system.Os.stat(target.path); a.st_dev==b.st_dev && a.st_ino==b.st_ino } catch(_:Exception) { false }
-            if(same) {
-                val temporary=File(storage,".nemesis-rename-"+UUID.randomUUID().toString())
-                if(old.renameTo(temporary)) {
-                    if(temporary.renameTo(target)) return target
-                    temporary.renameTo(old) // retain original on a failed rename
-                }
-            }
-        }
-        if(old.isDirectory && old.canonicalPath != target.canonicalPath) {
-            fun copyMissing(source:File,dest:File) {
-                if(source.isDirectory) { if(!dest.exists()) dest.mkdirs(); source.listFiles()?.forEach { copyMissing(it,File(dest,it.name)) } }
-                else if(source.isFile && !dest.exists()) { dest.parentFile?.mkdirs(); source.copyTo(dest,overwrite=false) }
-            }
-            try { copyMissing(old,target) } catch(_:Exception) { /* keep original intact */ }
-        }
-        target.mkdirs(); return target
-    }
     private fun copyAssetTree(path:String, target:File) {
+        if(java.nio.file.Files.isSymbolicLink(target.toPath()))return
         val children=assets.list(path) ?: emptyArray()
         if (children.isEmpty()) {
             if (!target.exists()) { target.parentFile?.mkdirs(); assets.open(path).use { input -> target.outputStream().use { input.copyTo(it) } } }
@@ -211,33 +193,30 @@ class MainActivity : Activity() {
     }
     private fun showSkills() {
         val skills=JSONArray(py.callAttr("list_skills").toString())
-        sheet("Skills disponibles", "Fichiers dans Nemesis/Skills. Work et Code peuvent les charger, lire leurs références et installer d’autres skills GitHub.") { body, dialog ->
+        sheet("Skills disponibles", "Bibliothèque de compétences du volume Linux. Work et Code peuvent les charger, lire leurs références et installer d’autres skills GitHub.") { body, dialog ->
             if(skills.length()==0) body.addView(label("Aucun skill installé.",14f,muted))
             for(i in 0 until skills.length()) {
                 val item=skills.getJSONObject(i); val name=item.optString("name")
                 body.addView(sheetRow(name,item.optString("description").take(140)) {
-                    dialog.dismiss(); val file=File(py.callAttr("skills_root").toString(),"$name/SKILL.md")
+                    dialog.dismiss(); val text=try{py.callAttr("skill_text",name).toString()}catch(e:Exception){toast("Skill inaccessible");return@sheetRow}
                     sheet(name,"Instructions du skill — source dans le dossier Skills") { content, _ ->
-                        content.addView(label(file.readText(),13f,strong).apply { setTextIsSelectable(true) })
+                        content.addView(label(text,13f,strong).apply { setTextIsSelectable(true) })
                     }
                 }); body.addView(gap(8))
             }
-        }
-    }
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == 501 && !busy) {
-            configureStorage()
-            if (results.isEmpty() || results[0] != PackageManager.PERMISSION_GRANTED) toast("Stockage partagé indisponible : les fichiers restent privés à l’application.")
         }
     }
     override fun onResume() {
         super.onResume()
         if (!NemesisService.isEnabled(applicationContext)) {
             NemesisService.setEnabled(applicationContext,true)
-            com.nemap.android.EmbeddedRuntime.start(applicationContext)
+            AgentRuntimeBootstrap.prepareSelectedProvider(applicationContext)
             if (!busy) configureStorage()
             startForegroundService(Intent(this, NemesisService::class.java))
+        }
+        if (!busy && InferenceStore.engine(this)==InferenceStore.NEM) {
+            AgentRuntimeBootstrap.prepareSelectedProvider(applicationContext)
+            py.callAttr("configure_endpoint",com.nemap.android.EmbeddedRuntime.port(),com.nemap.android.EmbeddedRuntime.token())
         }
         webHost?.let { com.nemap.android.web.WebViewHost.bindContainer(it) }
         currentSession?.let { if (screen == "chat") showChat(it) }
@@ -253,20 +232,34 @@ class MainActivity : Activity() {
         super.onDestroy()
     }
     @Deprecated("Deprecated in Java") override fun onBackPressed() {
-        if (drawer != null) closeDrawer() else if (screen == "memory") showSettings() else if (screen != "home") showHome() else super.onBackPressed()
+        when{drawer!=null->closeDrawer();screen=="memory"->showSettings();screen=="project"->showProjects();screen=="chat" && currentProjectId!=null->showProject(currentProjectId!!);screen=="chat" && currentSession==null->super.onBackPressed();else->showHome(newConversationMode)}
     }
     private fun shape(fill: Int, radius: Int = 16, border: Int? = null) = GradientDrawable().apply {
         setColor(fill); cornerRadius = dp(radius).toFloat(); border?.let { setStroke(dp(1), it) }
     }
     private fun label(s: String, size: Float = 15f, color: Int = strong, bold: Boolean = false) = TextView(this).apply {
         text = s; textSize = size; setTextColor(color); includeFontPadding = true
-        if (bold) setTypeface(typeface, Typeface.BOLD)
+        if (bold) typeface=StudioDesign.medium
+    }
+    private fun touch(fill:Int, radius:Int=14, edge:Int?=null)=android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x22796b60),shape(fill,radius,edge),shape(Color.WHITE,radius))
+    private fun displayTitle(text:String,size:Float=34f)=label(text,size,strong).apply{typeface=StudioDesign.display;includeFontPadding=false;letterSpacing=-.025f}
+    private fun eyebrow(text:String)=label(text,10.5f,muted,true).apply{letterSpacing=.13f;includeFontPadding=false}
+    private fun icon(name:String,color:Int=primary)=StudioGlyph(this,name,color)
+    private fun iconButton(name:String,desc:String,color:Int=strong,fill:Int=Color.TRANSPARENT,click:()->Unit)=FrameLayout(this).apply{
+        background=touch(fill,14);isFocusable=true;isClickable=true;contentDescription=desc
+        addView(icon(name,color),FrameLayout.LayoutParams(dp(22),dp(22),Gravity.CENTER));setOnClickListener{click()}
+    }
+    private fun itemRow(symbol:String,title:String,sub:String="",click:()->Unit):View=LinearLayout(this).apply{
+        orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;minimumHeight=dp(58);background=touch(white,14,line);setPadding(dp(14),dp(9),dp(12),dp(9));isFocusable=true;isClickable=true
+        addView(icon(symbol,primary),LinearLayout.LayoutParams(dp(21),dp(21)))
+        addView(column().apply{setPadding(dp(13),0,dp(8),0);addView(label(title,14.5f,strong,true).apply{maxLines=2;ellipsize=android.text.TextUtils.TruncateAt.END});if(sub.isNotBlank())addView(label(sub,12f,muted).apply{maxLines=2})},LinearLayout.LayoutParams(0,-2,1f))
+        addView(icon("right",muted),LinearLayout.LayoutParams(dp(15),dp(15)));setOnClickListener{click()}
     }
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     private fun gap(h: Int) = View(this).apply { layoutParams = LinearLayout.LayoutParams(1, dp(h)) }
     private fun action(text: String, fill: Int = Color.TRANSPARENT, color: Int = strong, click: () -> Unit): TextView = label(text, 14f, color, true).apply {
         gravity = Gravity.CENTER; minHeight = dp(48); setPadding(dp(12), dp(7), dp(12), dp(7))
-        background = shape(fill, 14); isClickable = true; isFocusable = true; setOnClickListener { click() }
+        background = touch(fill, 14); isClickable = true; isFocusable = true; setOnClickListener { click() }
     }
     /** Native NEMESIS sheet, not a platform AlertDialog. */
     private fun sheet(title: String, description: String = "", build: (LinearLayout, Dialog) -> Unit): Dialog {
@@ -276,7 +269,7 @@ class MainActivity : Activity() {
         outer.addView(grip,LinearLayout.LayoutParams(dp(40),dp(4)).apply { gravity=Gravity.CENTER_HORIZONTAL })
         outer.addView(gap(14))
         val head=LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL }
-        head.addView(label(title,20f,strong,true),LinearLayout.LayoutParams(0,-2,1f))
+        head.addView(displayTitle(title,23f),LinearLayout.LayoutParams(0,-2,1f))
         head.addView(action("×",Color.TRANSPARENT,muted) { dialog.dismiss() }.apply { textSize=24f; contentDescription="Fermer" },LinearLayout.LayoutParams(dp(48),dp(48)))
         outer.addView(head)
         if(description.isNotBlank()) { outer.addView(label(description,13f,muted)); outer.addView(gap(8)) }
@@ -309,7 +302,8 @@ class MainActivity : Activity() {
         setText(value)
     }
     private fun frame() {
-        drawer = null
+        activeTranscript=null;transcriptKey=null
+        sidebarView?.let{sidebarPositions[it.positionKey]=it.position()};sidebarView=null;drawer=null
         val h = host.value ?: FrameLayout(this).also { frame ->
             frame.setBackgroundColor(canvas); host.value = frame
             val web = FrameLayout(this).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS }
@@ -322,124 +316,44 @@ class MainActivity : Activity() {
         if (::root.isInitialized) h.removeView(root)
         while(h.childCount > 1) h.removeViewAt(h.childCount-1)
         val wide=isWideLayout()
-        if(wide) h.addView(expandedSidebar(),FrameLayout.LayoutParams(dp(300),-1,Gravity.START))
-        root = column().apply { setBackgroundColor(canvas) }
+        if(wide) h.addView(buildSidebar(false),FrameLayout.LayoutParams(dp(300),-1,Gravity.START))
+        root = column().apply { setBackgroundColor(canvas); isFocusableInTouchMode=true; requestFocus() }
         val content=FrameLayout.LayoutParams(-1,-1)
         if(wide) content.marginStart=dp(300)
         h.addView(root,content)
     }
-    private fun topBar(title: String, subtitle: String): View {
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(if(isWideLayout())dp(22) else dp(12),dp(8),dp(12),dp(8)); setBackgroundColor(white) }
-        if(!isWideLayout()) row.addView(action("☰", Color.TRANSPARENT, strong) { openDrawer() }.apply { textSize = 21f; contentDescription = "Ouvrir le menu" }, LinearLayout.LayoutParams(dp(48),dp(48)))
-        else row.addView(View(this),LinearLayout.LayoutParams(dp(8),dp(48)))
-        val titles = column().apply { setPadding(dp(7),0,0,0); addView(label(title,16f,strong,true).apply { maxLines = 1 }); addView(label(subtitle,11f,muted)) }
-        row.addView(titles, LinearLayout.LayoutParams(0,-2,1f))
-        val sessionId = if (screen == "chat") currentSession else null
-        if (sessionId != null && currentMode != "chat" && chatLoadingId != sessionId) {
-            row.addView(action("📁", Color.TRANSPARENT, primary) { showSessionFiles(sessionId) }.apply { textSize=22f; contentDescription="Fichiers du workspace de cette discussion" }, LinearLayout.LayoutParams(dp(48),dp(48)))
-        } else {
-            row.addView(action("＋", Color.TRANSPARENT, primary) { showHome() }.apply { textSize = 24f; contentDescription = "Nouvelle discussion" }, LinearLayout.LayoutParams(dp(48),dp(48)))
-        }
-        return row
+    private fun topBar(title:String,subtitle:String):View {
+        val row=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;setPadding(dp(8),dp(3),dp(8),dp(3));setBackgroundColor(canvas);minimumHeight=dp(56)}
+        if(!isWideLayout())row.addView(iconButton("menu","Ouvrir le menu"){openDrawer()},LinearLayout.LayoutParams(dp(48),dp(48)))
+        val texts=column().apply{setPadding(dp(8),0,dp(8),0);addView(label(title,17f,strong,true).apply{if(screen=="chat")id=R.id.chat_title;maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END});if(subtitle.isNotBlank())addView(label(subtitle,11.5f,muted).apply{maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})};row.addView(texts,LinearLayout.LayoutParams(0,-2,1f))
+        val sid=currentSession
+        if(screen=="chat"&&sid!=null&&chatLoadingId!=sid)row.addView(iconButton("files","Fichiers du workspace de cette discussion"){showSessionFiles(sid)},LinearLayout.LayoutParams(dp(48),dp(48)))
+        val end=if(screen=="chat"&&sid==null)iconButton("settings","Paramètres"){showSettings()}else iconButton("new","Nouvelle discussion"){showHome(newConversationMode,if(screen=="chat")currentProjectId else null)}
+        row.addView(end,LinearLayout.LayoutParams(dp(48),dp(48)));return row
     }
     private fun bottomNav(selected:String):View {
-        if(isWideLayout()) return View(this).apply { visibility=View.GONE }
-        val outer=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER; setBackgroundColor(white); setPadding(dp(8),dp(5),dp(8),dp(6)) }
-        val items=listOf(Triple("◉","Agent","agent"),Triple("▦","Projets","projects"),Triple("⌘","Code","code"),Triple("▤","Fichiers","files"))
-        for((icon,title,key) in items) {
-            val active=selected==key
-            val cell=column().apply { gravity=Gravity.CENTER; setPadding(dp(3),dp(7),dp(3),dp(5)); isClickable=true; isFocusable=true; background=if(active) shape(pale,16) else null; contentDescription=title }
-            cell.addView(label(icon,19f,if(active) primary else muted,true).apply { gravity=Gravity.CENTER })
-            cell.addView(label(title,10.5f,if(active) primary else muted,active).apply { gravity=Gravity.CENTER })
-            cell.setOnClickListener { when(key) { "agent"->showHome("work"); "projects"->showProjects(); "code"->showHome("code"); else->showFiles() } }
-            outer.addView(cell,LinearLayout.LayoutParams(0,-2,1f))
-        }
-        return outer
+        if(isWideLayout())return View(this).apply{visibility=View.GONE}
+        val deck=column().apply{setBackgroundColor(white);addView(separator())};val row=LinearLayout(this).apply{setPadding(dp(6),dp(3),dp(6),dp(3))}
+        for((key,title)in listOf("agent" to "Agent","projects" to "Projets","code" to "Code","files" to "Fichiers")){
+            val active=key==selected;val c=if(active)primary else muted
+            val cell=column().apply{gravity=Gravity.CENTER;isClickable=true;isFocusable=true;isSelected=active;contentDescription=title;background=touch(Color.TRANSPARENT,12)}
+            val mark=FrameLayout(this).apply{if(active)background=shape(pale,18);addView(icon(key,c),FrameLayout.LayoutParams(dp(20),dp(20),Gravity.CENTER))}
+            cell.addView(mark,LinearLayout.LayoutParams(dp(48),dp(28)));cell.addView(label(title,11f,c,active).apply{gravity=Gravity.CENTER});cell.setOnClickListener{when(key){"agent"->showHome("work");"code"->showHome("code");"projects"->showProjects();else->showFiles()}}
+            row.addView(cell,LinearLayout.LayoutParams(0,dp(52),1f))
+        };deck.addView(row);return deck
     }
-private fun sidebarSection(title:String):View = label(title,9.5f,muted,true).apply {
-        setPadding(dp(10),dp(9),0,dp(2)); letterSpacing=.06f
-    }
-    /** One clean, full-width navigation row: icon chip + label, active pill. */
-    private fun sidebarNavItem(icon:String, title:String, selected:Boolean, compact:Boolean=false, click:()->Unit):View {
-        val height=if(compact) 36 else 42
-        val row=LinearLayout(this).apply {
-            orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL
-            background=if(selected) shape(pale,11) else null; isClickable=true; isFocusable=true
-            contentDescription=title; setPadding(dp(4),dp(2),dp(8),dp(2))
-        }
-        val chipSize=if(compact) 26 else 29
-        row.addView(label(icon,if(compact) 14f else 15.5f,if(selected) primary else muted,true).apply {
-            gravity=Gravity.CENTER; background=shape(if(selected) white else canvas,8)
-        },LinearLayout.LayoutParams(dp(chipSize),dp(chipSize)))
-        row.addView(label(title,if(compact) 12.5f else 13.5f,if(selected) primary else strong,selected).apply {
-            maxLines=1; ellipsize=android.text.TextUtils.TruncateAt.END; setPadding(dp(10),0,0,0)
-        },LinearLayout.LayoutParams(0,-2,1f))
-        if(selected) row.addView(label("●",9f,primary,true).apply { setPadding(0,0,dp(4),0) })
-        row.setOnClickListener { click() }
-        return row.apply { layoutParams=LinearLayout.LayoutParams(-1,dp(height)) }
-    }
-    private fun expandedSidebar():View {
-        val panel=column().apply { setBackgroundColor(sidebar); setPadding(dp(12),dp(10),dp(10),dp(8)) }
-        val brand=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
-        brand.addView(ImageView(this).apply { setImageResource(R.drawable.nemesis_logo); scaleType=ImageView.ScaleType.CENTER_CROP; background=shape(pale,10); clipToOutline=true },LinearLayout.LayoutParams(dp(34),dp(34)))
-        brand.addView(column().apply { setPadding(dp(8),0,0,0); addView(label("NEMESIS",13f,strong,true)); addView(label("Votre espace IA",9.5f,muted)) },LinearLayout.LayoutParams(0,-2,1f))
-        panel.addView(brand); panel.addView(gap(7))
-        val search=EditText(this).apply { hint="Rechercher une discussion"; textSize=12f; setSingleLine(true); setTextColor(strong); setHintTextColor(muted); background=shape(white,11,line); setPadding(dp(10),0,dp(10),0); minHeight=dp(38); contentDescription="Rechercher une discussion" }
-        panel.addView(search); panel.addView(gap(6))
-        panel.addView(action("+  Nouvelle discussion",primary,white){create("work")}.apply{gravity=Gravity.CENTER;minHeight=dp(38);textSize=12f}); panel.addView(gap(4))
-        panel.addView(sidebarSection("NAVIGATION"))
-        addSidebarNavigation(panel) {}
-        panel.addView(sidebarSection("DISCUSSIONS"))
-        val list=column(); val listScroll=ScrollView(this).apply { isFillViewport=true; addView(list) }
-        panel.addView(listScroll,LinearLayout.LayoutParams(-1,0,1f))
-        fun refresh(query:String) {
-            list.removeAllViews(); val sessions=JSONArray(try{py.callAttr("list_sessions").toString()}catch(_:Exception){"[]"}); var shown=0
-            for(i in 0 until sessions.length()) {
-                val item=sessions.optJSONObject(i)?:continue
-                if(!item.isNull("project_id")) continue
-                val itemMode=item.optString("mode"); if(itemMode!="work" && itemMode!="code") continue
-                val title=item.optString("title"); if(!title.contains(query,true))continue; shown++
-                val id=item.optString("id")
-                val row=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL; background=shape(if(id==currentSession)pale else Color.TRANSPARENT,9) }
-                val text=column().apply {
-                    setPadding(dp(7),dp(4),dp(2),dp(4))
-                    addView(label(title,11.5f,strong,id==currentSession).apply{maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END})
-                    val tag=buildList{ add(modeName(itemMode)); if(item.optInt("pinned")==1) add("Épinglée"); if(item.optInt("uncertain")==1) add("À vérifier") }.joinToString(" · ")
-                    addView(label(tag,9.5f,muted))
-                    isClickable=true;isFocusable=true;setOnClickListener{showChat(id)}
-                    setOnLongClickListener{sessionOptions(item);true}
-                }
-                row.addView(text,LinearLayout.LayoutParams(0,-2,1f))
-                row.addView(action("⋯",Color.TRANSPARENT,muted){sessionOptions(item)}.apply{textSize=18f;contentDescription="Options de la discussion $title"},LinearLayout.LayoutParams(dp(36),dp(38)))
-                list.addView(row)
-            }
-            if(shown==0)list.addView(label("Aucune discussion",10.5f,muted).apply{setPadding(dp(7),dp(8),0,0)})
-        }
-        refresh(""); search.addTextChangedListener(object:TextWatcher{override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){};override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){refresh(s?.toString()?:"")};override fun afterTextChanged(s:Editable?){}})
-        panel.addView(separator())
-        addSidebarSecondaryNavigation(panel) {}
-        return panel
-    }
-    /** Primary spaces, one clear row each, in a stable order. */
-    private fun addSidebarNavigation(panel:LinearLayout, dismiss:()->Unit) {
-        fun item(icon:String,title:String,selected:Boolean,click:()->Unit) {
-            panel.addView(sidebarNavItem(icon,title,selected,false){dismiss();click()})
-            panel.addView(gap(1))
-        }
-        item("◉","Agent",(screen=="home"&&newConversationMode!="code")||(screen=="chat"&&currentMode=="work"&&currentProjectId==null)){showHome("work")}
-        item("⌘","Code",(screen=="home"&&newConversationMode=="code")||(screen=="chat"&&currentMode=="code"&&currentProjectId==null)){showHome("code")}
-        item("▦","Projets",screen=="projects"||screen=="project"||(screen=="chat"&&currentProjectId!=null)){showProjects()}
-    }
-    /** Secondary tools, compact but still one per row; no cramped tab cells. */
-    private fun addSidebarSecondaryNavigation(panel:LinearLayout, dismiss:()->Unit) {
-        panel.addView(sidebarSection("OUTILS"))
-        fun item(icon:String,title:String,selected:Boolean,click:()->Unit) {
-            panel.addView(sidebarNavItem(icon,title,selected,true){dismiss();click()})
-        }
-        item("◷","Automatisations",screen=="automations"){showAutomations()}
-        item("⇄","Connecteurs",screen=="connectors"){showConnectors()}
-        item("▤","Fichiers",screen=="files"){showFiles()}
-        item("⚙","Paramètres",screen=="settings"){showSettings()}
+    private fun buildSidebar(overlay:Boolean):ConversationSidebar {
+        val active=when(screen){"project","projects"->"projects";"chat"->if(currentProjectId!=null)"projects" else if(currentMode=="code")"code" else "agent";else->screen}
+        fun dismiss(){if(overlay)closeDrawer()}
+        if(active in setOf("agent","code","projects")){historySection=active;historyProject=if(active=="projects")currentProjectId else null}
+        val section=historySection;val project=historyProject;val keyForState=section+":"+project.orEmpty()
+        val side=ConversationSidebar(this,active,currentSession,sidebarPositions[keyForState]?:ConversationSidebar.Position(),{key->
+            dismiss();when(key){"agent"->showHome("work");"code"->showHome("code");"projects"->showProjects();"new"->showHome(if(currentProjectId==null)newConversationMode else "code", currentProjectId.takeIf{screen=="chat"||screen=="project"});"files"->showFiles();"automations"->showAutomations();"connectors"->showConnectors();"settings"->showSettings()}
+        },{item->dismiss();showChat(item.getString("id"))},{item->dismiss();sessionOptions(item)},if(overlay)({closeDrawer()})else null,section,project)
+        sidebarView=side
+        // One DB read per opening, not one per key. A recycled row never carries a stale click target.
+        try{chatLoader.execute{val items=try{JSONArray(py.callAttr("sidebar_sessions",section,project?:"").toString())}catch(_:Exception){null};runOnUiThread{if(!isFinishing&&!isDestroyed&&sidebarView===side){if(items!=null)side.bind(items)else side.failed()}}}}catch(_:java.util.concurrent.RejectedExecutionException){}
+        return side
     }
     private fun separator() = View(this).apply { setBackgroundColor(line); layoutParams = LinearLayout.LayoutParams(-1,dp(1)) }
     private fun scrollArea(pad: Int = 18): Pair<ScrollView,LinearLayout> {
@@ -454,57 +368,26 @@ private fun sidebarSection(title:String):View = label(title,9.5f,muted,true).app
     }
     private fun modeName(mode: String) = if(mode=="code") "Code" else "Agent"
     private fun modeDescription(mode: String) = when(mode) {
-        "work" -> "Fichiers et commandes essentielles"
-        "code" -> "Développement et environnement SSH"
+        "work" -> "Documents, recherche et shell Linux"
+        "code" -> "Développement, projets et terminal Linux"
         else -> "Une conversation, tout simplement"
     }
-    private fun showHome(initialMode:String="work") {
-        screen = "home"; currentSession = null; newConversationMode = if(initialMode=="code") "code" else "work"
-        val code=newConversationMode=="code"
-        frame(); root.addView(topBar(if(code)"NEMESIS CODE" else "NEMESIS", if(code)"Développement et projets" else "Votre assistant personnel")); root.addView(separator())
-        val (_, body) = scrollArea(24)
-        body.gravity = Gravity.CENTER_HORIZONTAL
-        body.addView(gap(26))
-        body.addView(ImageView(this).apply { setImageResource(R.drawable.nemesis_logo); scaleType = ImageView.ScaleType.CENTER_CROP; background = shape(pale,20); clipToOutline = true; contentDescription = "Logo NEMESIS" }, LinearLayout.LayoutParams(dp(62),dp(62)))
-        body.addView(gap(20))
-        body.addView(label(if(code)"NEMESIS Code" else "Bonjour,", 27f,strong,true).apply { gravity=Gravity.CENTER })
-        body.addView(label(if(code)"Votre espace de développement" else "que souhaitez-vous accomplir ?", 20f,strong,true).apply { gravity=Gravity.CENTER })
-        body.addView(gap(10))
-        body.addView(label(if(code)"Explorez vos dépôts, utilisez le terminal et poursuivez vos projets." else "Un agent polyvalent pour vos recherches, fichiers et applications.", 14f,muted).apply { gravity=Gravity.CENTER })
-        body.addView(gap(22))
-        body.addView(action(if(code)"＋  Nouvelle discussion Code" else "＋  Nouvelle discussion",primary,white){create(if(code)"code" else "work")})
-        body.addView(gap(20))
-        if(code) {
-            body.addView(label("DISCUSSIONS CODE",11f,muted,true).apply{gravity=Gravity.START});body.addView(gap(6))
-            val sessions=JSONArray(try{py.callAttr("list_sessions").toString()}catch(_:Exception){"[]"});var shown=0
-            for(i in 0 until sessions.length()) {
-                val item=sessions.optJSONObject(i)?:continue
-                if(item.optString("mode")!="code" || !item.isNull("project_id")) continue
-                shown++
-                val id=item.optString("id");val title=item.optString("title")
-                val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;background=shape(white,12,line)}
-                row.addView(action(title,Color.TRANSPARENT,strong){showChat(id)}.apply{gravity=Gravity.CENTER_VERTICAL;maxLines=1;setOnLongClickListener{sessionOptions(item);true}},LinearLayout.LayoutParams(0,dp(50),1f))
-                row.addView(action("⋯",Color.TRANSPARENT,muted){sessionOptions(item)}.apply{contentDescription="Options de la discussion $title"},LinearLayout.LayoutParams(dp(44),dp(44)))
-                body.addView(row);body.addView(gap(5))
-            }
-            if(shown==0)body.addView(label("Vos discussions Code apparaîtront ici.",13f,muted).apply{gravity=Gravity.START})
-            body.addView(gap(12));body.addView(action("▦  Ouvrir les projets",pale,primary){showProjects()})
-        } else {
-            body.addView(label("Vos discussions précédentes restent accessibles dans le menu latéral.",12f,muted).apply { gravity=Gravity.CENTER })
-        }
-        root.addView(bottomNav(if(code) "code" else "agent"))
+    /** A new thread is the normal chat UI, not a landing page. Merely opening it writes no history. */
+    private fun showHome(initialMode:String="work",projectId:String?=null){
+        val mode=if(initialMode=="code"||projectId!=null)"code" else "work";newConversationMode=mode
+        ++chatLoadSerial;chatLoadingId=null
+        val empty=JSONObject().put("title","Nemesis").put("mode",mode).put("project_id",projectId?:JSONObject.NULL).put("messages",JSONArray())
+        renderChat(draftKey(mode,projectId),null,empty,newDraft=true)
     }
-    private fun create(mode: String, projectId:String?=null) {
-        if (busy) { toast("Attendez la fin de la réponse en cours."); return }
-        val r = try { JSONObject((if(projectId==null) py.callAttr("create_session",mode) else py.callAttr("create_session",mode,projectId)).toString()) }
-            catch(e:Exception) { toast("Création de la discussion impossible : ${e.message ?: "erreur interne"}"); return }
-        if (!r.optBoolean("ok")) { toast(r.optString("error","Création impossible")); return }
-        if (projectId!=null && r.optString("project_id")!=projectId) { toast("La discussion n’a pas été rattachée au projet; aucune conversation n’a été ouverte."); return }
-        showChat(r.getString("id"))
+    private fun materializeDraft(key:String,mode:String,project:String?):String?{
+        if(busy){toast("Attendez la fin de la réponse en cours.");return null}
+        val r=try{JSONObject((if(project==null)py.callAttr("create_session",mode)else py.callAttr("create_session",mode,project)).toString())}catch(_:Exception){toast("Impossible de créer cette discussion.");return null}
+        if(!r.optBoolean("ok")||(project!=null && r.optString("project_id")!=project)){toast(r.optString("error","Création impossible"));return null}
+        return r.getString("id").also{sid->drafts[sid]=drafts.remove(key).orEmpty();attachments.remove(key)?.let{attachments[sid]=it}}
     }
     private fun refreshCurrentScreen() {
         when(screen) {
-            "chat" -> currentSession?.let { showChat(it) } ?: showHome(newConversationMode)
+            "chat" -> currentSession?.let { showChat(it) } ?: showHome(newConversationMode,currentProjectId)
             "projects" -> showProjects()
             "project" -> currentProjectId?.let { showProject(it) } ?: showProjects()
             "automations" -> showAutomations()
@@ -514,45 +397,17 @@ private fun sidebarSection(title:String):View = label(title,9.5f,muted,true).app
             else -> showHome(newConversationMode)
         }
     }
-    private fun closeDrawer() { drawer?.let { host.value?.removeView(it) }; drawer = null }
-    private fun openDrawer() {
-        if (isWideLayout() || drawer != null) return
-        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(root.windowToken,0)
-        val layer=FrameLayout(this)
-        layer.addView(View(this).apply{setBackgroundColor(0x660C2133);setOnClickListener{closeDrawer()}},FrameLayout.LayoutParams(-1,-1))
-        val width=minOf(dp(322),resources.displayMetrics.widthPixels-dp(42))
-        val menu=column().apply{setBackgroundColor(sidebar);setPadding(dp(12),dp(10),dp(10),dp(8));elevation=dp(10).toFloat()}
-        val brand=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;orientation=LinearLayout.HORIZONTAL}
-        brand.addView(ImageView(this).apply{setImageResource(R.drawable.nemesis_logo);scaleType=ImageView.ScaleType.CENTER_CROP;background=shape(pale,10);clipToOutline=true},LinearLayout.LayoutParams(dp(36),dp(36)))
-        brand.addView(column().apply{setPadding(dp(8),0,0,0);addView(label("NEMESIS",13f,strong,true));addView(label("Votre espace IA",9.5f,muted))},LinearLayout.LayoutParams(0,-2,1f))
-        brand.addView(action("×",Color.TRANSPARENT,muted){closeDrawer()}.apply{textSize=20f;contentDescription="Fermer le menu"},LinearLayout.LayoutParams(dp(38),dp(38)))
-        menu.addView(brand);menu.addView(gap(7))
-        val search=EditText(this).apply{hint="Rechercher une discussion";textSize=12f;setSingleLine(true);setTextColor(strong);setHintTextColor(muted);background=shape(white,11,line);setPadding(dp(10),0,dp(10),0);minHeight=dp(38);contentDescription="Rechercher une discussion"}
-menu.addView(search);menu.addView(gap(6))
-        menu.addView(action("+  Nouvelle discussion",primary,white){closeDrawer();create("work")}.apply{gravity=Gravity.CENTER;minHeight=dp(38);textSize=12f});menu.addView(gap(4))
-        menu.addView(sidebarSection("NAVIGATION"))
-        addSidebarNavigation(menu) { closeDrawer() }
-        menu.addView(sidebarSection("DISCUSSIONS"))
-        val list=column();val scroll=ScrollView(this).apply{addView(list);isFillViewport=true}
-        menu.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
-        fun refresh(query:String){
-            list.removeAllViews();val sessions=JSONArray(try{py.callAttr("list_sessions").toString()}catch(_:Exception){"[]"});var shown=0
-            for(i in 0 until sessions.length()){
-                val item=sessions.optJSONObject(i)?:continue
-                if(!item.isNull("project_id"))continue
-                val itemMode=item.optString("mode");if(itemMode!="work" && itemMode!="code")continue
-                val title=item.optString("title");if(!title.contains(query,true))continue;shown++
-                val id=item.optString("id");val row=LinearLayout(this).apply{orientation=LinearLayout.HORIZONTAL;gravity=Gravity.CENTER_VERTICAL;background=shape(if(id==currentSession)pale else Color.TRANSPARENT,9)}
-                val text=column().apply{setPadding(dp(8),dp(5),dp(2),dp(5));addView(label(title,12f,strong,id==currentSession).apply{maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END});val tag=buildList{add(modeName(itemMode));if(item.optInt("pinned")==1)add("Épinglée");if(item.optInt("uncertain")==1)add("À vérifier")}.joinToString(" · ");addView(label(tag,9.5f,muted));isClickable=true;isFocusable=true;setOnClickListener{closeDrawer();showChat(id)};setOnLongClickListener{closeDrawer();sessionOptions(item);true}}
-                row.addView(text,LinearLayout.LayoutParams(0,-2,1f));row.addView(action("⋯",Color.TRANSPARENT,muted){closeDrawer();sessionOptions(item)}.apply{textSize=19f;contentDescription="Options de la discussion $title"},LinearLayout.LayoutParams(dp(40),dp(40)))
-                list.addView(row)
-            }
-            if(shown==0)list.addView(label("Aucune discussion trouvée.",11f,muted).apply{setPadding(dp(8),dp(10),0,0)})
-        }
-        refresh("");search.addTextChangedListener(object:TextWatcher{override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){};override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){refresh(s?.toString()?:"")};override fun afterTextChanged(s:Editable?){}})
-        menu.addView(separator())
-        addSidebarSecondaryNavigation(menu) { closeDrawer() }
-        layer.addView(menu,FrameLayout.LayoutParams(width,-1,Gravity.START));host.value?.addView(layer,FrameLayout.LayoutParams(-1,-1));drawer=layer
+    private fun closeDrawer(){
+        if(drawer==null)return
+        sidebarView?.let{sidebarPositions[it.positionKey]=it.position()};sidebarView=null
+        (getSystemService(INPUT_METHOD_SERVICE)as InputMethodManager).hideSoftInputFromWindow(root.windowToken,0)
+        drawer?.let{host.value?.removeView(it)};drawer=null;root.importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+    }
+    private fun openDrawer(){
+        if(isWideLayout()||drawer!=null)return
+        (getSystemService(INPUT_METHOD_SERVICE)as InputMethodManager).hideSoftInputFromWindow(root.windowToken,0)
+        val layer=FrameLayout(this);layer.addView(View(this).apply{setBackgroundColor(0x66302b25);importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO;setOnClickListener{closeDrawer()}},FrameLayout.LayoutParams(-1,-1))
+        val menu=buildSidebar(true);menu.elevation=dp(8).toFloat();val width=minOf(dp(332),resources.displayMetrics.widthPixels-dp(32));layer.addView(menu,FrameLayout.LayoutParams(width,-1,Gravity.START));root.importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS;host.value?.addView(layer,FrameLayout.LayoutParams(-1,-1));drawer=layer;menu.requestFocus()
     }
     private fun showProjects() {
         currentProjectId=null;screen="projects";currentSession=null;frame();root.addView(topBar("Projets","Conversations, fichiers et contexte partagés"));root.addView(separator())
@@ -599,13 +454,9 @@ menu.addView(search);menu.addView(gap(6))
         projectActions.addView(action("Supprimer",Color.TRANSPARENT,danger){confirmDeleteProject(id,name)},LinearLayout.LayoutParams(0,dp(42),1f))
         body.addView(projectActions);body.addView(gap(6))
         body.addView(action("＋  Ajouter des fichiers au projet",pale,primary){chooseProjectUpload(id)});body.addView(gap(14))
-        val rootPath=File(py.callAttr("project_root",id).toString());if(!rootPath.exists())rootPath.mkdirs()
-        body.addView(label("FICHIERS",11f,muted,true));body.addView(gap(5))
-        val files=rootPath.walkTopDown().maxDepth(8).filter{it.isFile && !it.isHidden}.take(100).toList()
-        if(files.isEmpty())body.addView(label("Aucun fichier pour le moment.",12f,muted))
-        for(file in files){val rel=file.relativeTo(rootPath).path;body.addView(sheetRow(rel,"${file.length()} octets") { toast("Fichier du projet : $rel") });body.addView(gap(5))}
+        body.addView(itemRow("files","Fichiers du projet","Ouvrir le workspace Linux partagé"){showGroup(place("project",id),name)})
         body.addView(gap(14));body.addView(label("DISCUSSIONS",11f,muted,true));body.addView(gap(5))
-        body.addView(action("＋  Nouvelle discussion",primary,white){create("code",id)});body.addView(gap(8))
+        body.addView(action("＋  Nouvelle discussion",primary,white){showHome("code",id)});body.addView(gap(8))
         val sessions=JSONArray(py.callAttr("list_sessions").toString());var count=0
         for(i in 0 until sessions.length()) {
             val session=sessions.getJSONObject(i);if(session.optString("project_id")!=id)continue;count++
@@ -632,7 +483,7 @@ menu.addView(search);menu.addView(gap(6))
         if(busy){toast("Attendez la fin de la tâche du projet avant de le supprimer.");return}
         val data=try{JSONObject(py.callAttr("project_get",id).toString())}catch(_:Exception){JSONObject()}
         if(!data.optBoolean("ok")){toast("Projet introuvable");showProjects();return}
-        sheet("Supprimer le projet ?","« $name » et ses discussions locales, tâches planifiées, mémoires et fichiers partagés seront supprimés. Cette action est irréversible. Les autres projets et discussions ne seront pas touchés."){body,dialog->
+        sheet("Supprimer le projet ?","« $name » et ses discussions locales, tâches planifiées, mémoires et fichiers partagés seront supprimés. Cette action est irréversible. Les autres projets et les fichiers du serveur SSH ne seront pas touchés."){body,dialog->
             body.addView(action("Supprimer le projet et son contenu",danger,white){
                 Thread{
                     val result=try{JSONObject(py.callAttr("project_delete",id).toString())}catch(e:Exception){JSONObject().put("ok",false).put("error",e.message?:"Erreur interne")}
@@ -650,11 +501,7 @@ menu.addView(search);menu.addView(gap(6))
         })}
     }
 
-    private fun chooseProjectUpload(id:String) {
-        projectUploadId=id
-        val intent=Intent(Intent.ACTION_OPEN_DOCUMENT).apply{addCategory(Intent.CATEGORY_OPENABLE);type="*/*"}
-        try{startActivityForResult(intent,305)}catch(_:Exception){projectUploadId=null;toast("Sélecteur de fichiers indisponible.")}
-    }
+    private fun chooseProjectUpload(id:String)=chooseImport(place("project",id))
 
     private fun showAutomations() {
         val previousSession=currentSession
@@ -727,7 +574,7 @@ menu.addView(search);menu.addView(gap(6))
     }
     private fun confirmDelete(id:String) {
         if(busy) { toast("Attendez la fin de la réponse."); return }
-        sheet("Supprimer la discussion ?", "La copie locale sera supprimée. La conversation DeepSeek ne sera pas supprimée.") { body, dialog ->
+        sheet("Supprimer la discussion ?", "Seule la discussion sur cet appareil sera supprimée. Cette action ne supprime rien chez le fournisseur.") { body, dialog ->
             body.addView(action("Supprimer",danger,white) {
                 val result=try{JSONObject(py.callAttr("delete_session",id).toString())}catch(e:Exception){JSONObject().put("ok",false).put("error",e.message?:"Suppression impossible")}
                 if(result.optBoolean("ok")){dialog.dismiss();drafts.remove(id);if(currentSession==id)showHome()else refreshCurrentScreen()}
@@ -736,12 +583,12 @@ menu.addView(search);menu.addView(gap(6))
             body.addView(action("Annuler",Color.TRANSPARENT,muted) { dialog.dismiss() })
         }
     }
-    private fun bubble(role:String, text:String, sessionId:String?=null, messageId:Long=0L, durationMs:Long?=null, initialRating:Int=0, attachmentData:JSONArray?=null): View {
+    private fun bubble(role:String, text:String, sessionId:String?=null, messageId:Long=0L, durationMs:Long?=null, initialRating:Int=0, attachmentData:JSONArray?=null,showCopy:Boolean=false): View {
         val row=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=if(role=="user") Gravity.END else Gravity.START }
         val card=column().apply {
-            setPadding(dp(16),dp(13),dp(16),dp(13)); background=shape(if(role=="user") pale else white,20,if(role=="error") Color.rgb(232,187,185) else line)
-            addView(label(if(role=="user") "VOUS" else if(role=="error") "ATTENTION" else "NEMESIS",10f,if(role=="error") danger else primary,true)); addView(gap(5))
-            val msg=label("",15f,if(role=="error") danger else strong).apply { setTextIsSelectable(true); setLineSpacing(dp(3).toFloat(),1f) }
+            setPadding(dp(if(role=="assistant")2 else 15),dp(11),dp(if(role=="assistant")2 else 15),dp(12)); background=if(role=="assistant")null else shape(if(role=="user")sidebar else pale,18,if(role=="error")line else null)
+            if(currentMode=="chat" || role=="error"){addView(label(if(role=="user") "VOUS" else if(role=="error") "Attention" else "NEMESIS",11f,if(role=="error") danger else muted,true));addView(gap(5))}
+            val msg=label("",if(role=="assistant" && currentMode!="chat")17f else 16f,if(role=="error") danger else strong).apply { if(role=="assistant" && currentMode!="chat")typeface=StudioDesign.display;setTextIsSelectable(true); setLineSpacing(dp(3).toFloat(),1f) }
             if (text.length <= 8_000) {
                 if(role=="user" || role=="error") msg.text=text else markdown.setMarkdown(msg,text)
                 addView(msg)
@@ -782,7 +629,7 @@ menu.addView(search);menu.addView(gap(6))
                     gravity=Gravity.CENTER; contentDescription=description; isClickable=true; isFocusable=true
                     setOnClickListener { click() }
                 }
-                footer.addView(marker("⧉","Copier la réponse") {
+                if(showCopy)footer.addView(marker("⧉","Copier la réponse") {
                     val clipboard=getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
                     clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Réponse NEMESIS",text)); toast("Réponse copiée")
                 },LinearLayout.LayoutParams(dp(40),dp(40)))
@@ -803,76 +650,23 @@ menu.addView(search);menu.addView(gap(6))
                     footer.addView(label("◷  $elapsed",11f,muted).apply { contentDescription="Temps de réponse : $elapsed"; setPadding(dp(5),0,0,0) })
                 }
                 addView(footer)
-            } else if(role=="assistant" && currentMode!="chat" && durationMs!=null) {
-                val seconds=(durationMs+500)/1000
-                val elapsed=if(seconds<60) "${seconds} s" else "${seconds/60} min ${seconds%60} s"
-                addView(label("◷  $elapsed",11f,muted).apply { contentDescription="Durée de la tâche : $elapsed"; setPadding(dp(5),dp(8),0,0) })
+
             }
         }
         val paneWidth=if(isWideLayout()) wideContentWidthPx() else resources.displayMetrics.widthPixels
         val width = (paneWidth * if(role=="user") .83 else .90).toInt()
-        row.addView(card,LinearLayout.LayoutParams(width,-2)); return row
+        row.addView(card,LinearLayout.LayoutParams(if(role=="assistant" && currentMode!="chat")-1 else width,-2)); return row
     }
-    private fun toolCard(raw: String): View {
-        val obj=try { JSONObject(raw) } catch(_:Exception) { null }
-        val name=obj?.optString("name") ?: raw.substringBefore(" — ")
-        val result=obj?.optJSONObject("result"); val pending=result?.optBoolean("pending",false) ?: false; val ok=result?.optBoolean("success",false) ?: !raw.contains("échec")
-        val params=obj?.optJSONObject("parameters"); val arg=params?.optString("command")?.ifBlank { params.optString("path") } ?: ""
-        val card=column().apply { background=shape(white,16,line); setPadding(dp(13),dp(8),dp(13),dp(8)) }
-        val row=LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL; orientation=LinearLayout.HORIZONTAL }
-        row.addView(label(if(pending) "…" else if(ok) "✓" else "!",15f,if(pending || ok) primary else danger,true).apply { gravity=Gravity.CENTER; background=shape(pale,10) },LinearLayout.LayoutParams(dp(34),dp(34)))
-        val titles=column().apply { setPadding(dp(10),0,0,0); addView(label(name + if(pending) " · en cours" else if(ok) " · terminé" else " · échec",13f,strong,true)); if(arg.isNotBlank()) addView(label(arg.take(70),12f,muted).apply { maxLines=1 }) }
-        row.addView(titles,LinearLayout.LayoutParams(0,-2,1f)); val arrow=label("⌄",20f,muted); row.addView(arrow)
-        val detail=label(if(obj==null) raw else "PARAMÈTRES\n${params?.toString(2) ?: "{}"}\n\nRÉSULTAT\n${result?.toString(2) ?: "{}"}",12f,strong).apply {
-            typeface=Typeface.MONOSPACE; setTextIsSelectable(true); setPadding(dp(8),dp(14),dp(8),dp(8)); visibility=View.GONE
-        }
-        row.isClickable=true; row.isFocusable=true; row.contentDescription="Détails de l’outil $name"; row.setOnClickListener { val open=detail.visibility==View.GONE; detail.visibility=if(open) View.VISIBLE else View.GONE; arrow.text=if(open) "⌃" else "⌄" }
-        if(getSharedPreferences("display",MODE_PRIVATE).getBoolean("tool_details",false)) { detail.visibility=View.VISIBLE; arrow.text="⌃" }
-        card.addView(row); card.addView(detail); return card
+    private fun legacyMemoryTool(raw:String):View? {
+        val v=try{JSONObject(raw)}catch(_:Exception){return null};if(v.optString("name") !in setOf("memory_add","memory_update","memory_delete"))return null
+        val r=v.optJSONObject("result");return label(if(r?.optBoolean("pending")==true)"Mise à jour de la mémoire…" else if(r?.optBoolean("success")==true)"Mémoire mise à jour" else "Mise à jour de la mémoire impossible",12f,muted)
     }
-    private fun compactTool(raw:String, mode:String):View? {
-        val obj=try { JSONObject(raw) } catch(_:Exception) { null }
-        val name=obj?.optString("name") ?: "outil"
-        val result=obj?.optJSONObject("result")
-        val pending=result?.optBoolean("pending",false) ?: false
-        val ok=result?.optBoolean("success",false) ?: false
-        if(mode=="chat") {
-            if(name !in listOf("memory_add","memory_update","memory_delete")) return null
-            val message=if(pending) "Mise à jour de la mémoire…" else if(ok) "Mémoire mise à jour" else "Mise à jour de la mémoire impossible"
-            return label(message,12f,if(!pending && !ok) danger else muted).apply { setPadding(dp(4),dp(2),0,dp(2)) }
+    private fun artifactTile(path:String,click:()->Unit):View {
+        val ext=File(path).extension.uppercase(java.util.Locale.ROOT);val fmt=when(ext){"PDF"->"Document PDF";"DOCX"->"Document Word";"XLSX"->"Classeur Excel";"PY"->"Source Python";else->"Fichier du workspace"}
+        return LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL;setPadding(dp(12),dp(9),dp(12),dp(9));background=touch(white,13,line);minimumHeight=dp(58);isFocusable=true;contentDescription="Ouvrir le fichier $path";setOnClickListener{click()}
+            val badge=label(ext.take(5).ifEmpty{"FIC"},10f,primary,true).apply{gravity=Gravity.CENTER;background=shape(pale,8)};addView(badge,LinearLayout.LayoutParams(dp(43),dp(38)))
+            val titles=column().apply{setPadding(dp(12),0,dp(8),0);addView(label(File(path).name,14f,strong,true).apply{maxLines=2;ellipsize=android.text.TextUtils.TruncateAt.END});addView(label(fmt,12f,muted))};addView(titles,LinearLayout.LayoutParams(0,-2,1f));addView(icon("right",muted),LinearLayout.LayoutParams(dp(15),dp(15)))
         }
-        val title=when(name) {
-            "bash" -> "Exécution d’une commande"; "read_file" -> "Lecture d’un fichier"; "write_file" -> "Création d’un fichier"
-            "edit", "append" -> "Modification d’un fichier"; "download_file" -> "Récupération d’un fichier"
-            "web_search" -> "Recherche sur le Web"; "web_fetch" -> "Consultation d’une page Web"
-            "memory_add", "memory_update", "memory_delete" -> "Mise à jour de la mémoire"
-            "memory_get", "memory_search" -> "Consultation de la mémoire"
-            "skill_list", "skill_read", "skill_install", "skill_sync" -> "Utilisation d’un skill"
-            "mcp_list", "mcp_tools", "mcp_call" -> "Utilisation d’un outil connecté"
-            "open_url" -> "Ouverture du navigateur"
-            "share_text" -> "Préparation d’un partage"
-            "android_device" -> "Manipulation d’une application Android"
-            "web_preview_start" -> "Démarrage de l’aperçu Web"
-            "project_memory_add", "project_memory_update", "project_memory_delete" -> "Mémoire du projet mise à jour"
-            "project_memory_search" -> "Consultation de la mémoire du projet"
-            else -> "Utilisation d’un outil"
-        }
-        val card=label((if(pending) "◌  " else if(ok) "✓  " else "!  ")+title+(if(pending) "…" else if(!ok) " · échec" else "  › détails"),12f,if(!pending && !ok) danger else muted).apply {
-            setPadding(dp(8),dp(6),dp(8),dp(6));background=shape(pale,10);isClickable=true;isFocusable=true
-            contentDescription=title+if(ok)" · toucher pour afficher les paramètres et le résultat" else " · échec"
-        }
-        card.setOnClickListener {
-            val details=try{JSONObject(raw)}catch(_:Exception){JSONObject()}
-            val arguments=details.optJSONObject("parameters")?.toString(2)?.take(7000)?:"{}"
-            val output=details.optJSONObject("result")?.toString(2)?.take(10000)?:raw.take(10000)
-            sheet(title,"Détails de l’action et résultat retourné par l’outil") { body,_ ->
-                body.addView(label("PARAMÈTRES",11f,muted,true));body.addView(gap(4))
-                body.addView(label(arguments,12f,strong).apply{typeface=Typeface.MONOSPACE;setTextIsSelectable(true);setPadding(dp(10),dp(8),dp(10),dp(8));background=shape(canvas,12)})
-                body.addView(gap(10));body.addView(label("RÉSULTAT",11f,muted,true));body.addView(gap(4))
-                body.addView(label(output,12f,strong).apply{typeface=Typeface.MONOSPACE;setTextIsSelectable(true);setPadding(dp(10),dp(8),dp(10),dp(8));background=shape(canvas,12)})
-            }
-        }
-        return card
     }
     private fun recoverChat(id:String,known:String) {
         sheet("Reprendre la discussion", "Le dernier message a peut-être été envoyé à DeepSeek. Il ne sera pas renvoyé automatiquement. Vérifiez la conversation avant de continuer.") { body, dialog ->
@@ -894,7 +688,7 @@ menu.addView(search);menu.addView(gap(6))
             root.addView(label("Chargement…",14f,muted).apply { gravity=Gravity.CENTER },LinearLayout.LayoutParams(-1,0,1f))
         }
         try { chatLoader.execute {
-            val session=try { JSONObject(py.callAttr("get_session",id,count).toString()) }
+            val session=try { JSONObject(py.callAttr("get_session",id,count,true).toString()) }
                 catch(e:Exception) { JSONObject().put("ok",false).put("error",e.message ?: "Chargement impossible") }
             runOnUiThread {
                 if (isFinishing || isDestroyed || ticket != chatLoadSerial || screen != "chat" || currentSession != id) return@runOnUiThread
@@ -904,115 +698,158 @@ menu.addView(search);menu.addView(gap(6))
             }
         } } catch (_:java.util.concurrent.RejectedExecutionException) { chatLoadingId=null }
     }
-    private fun renderChat(id:String, preservedScrollY:Int?, session:JSONObject) {
-        currentSession=id; currentMode=session.optString("mode","work"); currentProjectId=if(session.isNull("project_id")) null else session.optString("project_id").takeIf{it.isNotBlank()}; screen="chat"; frame()
-        root.addView(topBar("NEMESIS",modeName(currentMode)+" · DeepSeek")); root.addView(separator())
-        val (scroll,body)=scrollArea(16)
-        // The shortcut floats above the discussion, not inside the growing
-        // message list, and only appears when more content is below the reader.
-        val scrollHost = scroll.parent as? android.view.ViewGroup
-        scrollHost?.removeView(scroll)
-        // On Chromebook/tablet scrollArea placed the scroll in a weighted stage.
-        // Remove that now-empty stage too, or it competes with scrollLayer for half the height.
-        if (scrollHost != null && scrollHost !== root) root.removeView(scrollHost)
-        val scrollLayer=FrameLayout(this)
-        scrollLayer.addView(scroll,FrameLayout.LayoutParams(-1,-1))
+    private fun renderChat(id:String,preservedScrollY:Int?,session:JSONObject,newDraft:Boolean=false) {
+        val position=if(transcriptKey==id && activeTranscript?.isAttachedToWindow==true)activeTranscript?.mark() else restoredPosition ?: preservedScrollY?.let{TranscriptScroll.Position(false,0,0,it)};restoredPosition=null
+        currentSession=if(newDraft)null else id; currentMode=session.optString("mode","work"); currentProjectId=if(session.isNull("project_id")) null else session.optString("project_id").takeIf{it.isNotBlank()};newConversationMode=currentMode;screen="chat";frame()
+        val engineCaption=if(InferenceStore.engine(this)==InferenceStore.TH) "TokenHarbor · "+InferenceStore.selected(this) else InferenceStore.title(this)
+        root.addView(topBar(session.optString("title").ifBlank{"Nouvelle discussion"},modeName(currentMode)+" · "+engineCaption)); root.addView(separator())
+        val scroll=TranscriptScroll(this);scroll.id=R.id.chat_timeline
+        val body=column().apply{setPadding(dp(16),dp(14),dp(16),dp(16))};scroll.addView(body)
+        val scrollLayer=FrameLayout(this);scrollLayer.addView(scroll,FrameLayout.LayoutParams(-1,-1))
         val down=label("↓",22f,primary,true).apply {
-            gravity=Gravity.CENTER; background=shape(white,99,line); elevation=dp(5).toFloat()
-            contentDescription="Aller en bas de la discussion"; isClickable=true; isFocusable=true; visibility=View.GONE
-            setOnClickListener { scroll.smoothScrollTo(0,body.height) }
+            gravity=Gravity.CENTER;background=touch(white,99,line);elevation=dp(4).toFloat();visibility=View.GONE
+            contentDescription="Aller en bas de la discussion";isClickable=true;isFocusable=true;setOnClickListener{scroll.followEnd()}
         }
-        scrollLayer.addView(down,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.END).apply { marginEnd=dp(16); bottomMargin=dp(16) })
-        fun updateDownButton() { down.visibility=if(scroll.canScrollVertically(1)) View.VISIBLE else View.GONE }
-        scroll.setOnScrollChangeListener { _:View, _:Int, _:Int, _:Int, _:Int -> updateDownButton() }
-        body.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> updateDownButton() }
-        scroll.post { updateDownButton() }
-        val transcriptParams=LinearLayout.LayoutParams(if(isWideLayout())wideContentWidthPx() else -1,0,1f)
-        if(isWideLayout()) transcriptParams.gravity=Gravity.CENTER_HORIZONTAL
-        root.addView(scrollLayer,transcriptParams)
-        val messages=session.optJSONArray("messages") ?: JSONArray()
-        val messageRevision=session.optLong("messages_revision",0)
-        if(session.optBoolean("has_older",false)) {
-            body.addView(action("Afficher les messages précédents",pale,primary) {
-                historyVisible[id]=(historyVisible[id] ?: 20)+20
-                showChat(id,scroll.scrollY)
-            }.apply { contentDescription="Afficher les messages précédents" }); body.addView(gap(12))
+        scrollLayer.addView(down,FrameLayout.LayoutParams(dp(48),dp(48),Gravity.BOTTOM or Gravity.END).apply{marginEnd=dp(12);bottomMargin=dp(12)})
+        scroll.positionChanged={val want=if(scroll.canScrollVertically(1))View.VISIBLE else View.GONE;if(down.visibility!=want)down.visibility=want}
+        root.addView(scrollLayer,LinearLayout.LayoutParams(if(isWideLayout())wideContentWidthPx() else -1,0,1f).apply{gravity=Gravity.CENTER_HORIZONTAL})
+        val messages=session.optJSONArray("messages")?:JSONArray();var revision=session.optLong("messages_revision");var tailId=0L
+        var loadOlder:()->Unit={}
+        val previous=column();val previousButton=action("Afficher les messages précédents",pale,primary){loadOlder()}.apply{contentDescription="Afficher les messages précédents"};previous.addView(previousButton);previous.addView(gap(12));previous.visibility=if(session.optBoolean("has_older"))View.VISIBLE else View.GONE;body.addView(previous)
+        val empty=column().apply{gravity=Gravity.CENTER;addView(icon("mark"),LinearLayout.LayoutParams(dp(32),dp(32)));addView(gap(12));addView(displayTitle(if(currentMode=="code")"Discussion Code" else "Nouvelle discussion",26f))};body.addView(empty)
+        val rows=column();body.addView(rows)
+        val records=java.util.TreeMap<Long,JSONObject>();val groups=mutableMapOf<Long,JSONObject>();val groupRev=mutableMapOf<Long,Long>()
+        val slots=mutableMapOf<Long,LinearLayout>();val bands=mutableMapOf<Long,TurnActivityBand>();val rendered=mutableMapOf<Long,String>();val pendingTools=mutableListOf<Long>()
+        val modern=currentMode=="work" || currentMode=="code"
+        scroll.pick={y->var lo=0;var hi=rows.childCount;while(lo<hi){val mid=(lo+hi) ushr 1;if(rows.top+rows.getChildAt(mid).bottom<=y)lo=mid+1 else hi=mid};if(lo==rows.childCount)null else rows.getChildAt(lo).let{(it.tag as Long) to (rows.top+it.top)}}
+        scroll.topOf={k->slots[k]?.let{rows.top+it.top}}
+        fun readActivity(method:String,turn:Long,value:Long,receive:(JSONObject?)->Unit){
+            try{chatLoader.execute{val result=try{JSONObject(py.callAttr(method,id,turn,value).toString())}catch(_:Exception){null};runOnUiThread{if(activeTranscript===scroll && scroll.isAttachedToWindow && !isDestroyed && !isFinishing)receive(result)}}}catch(_:java.util.concurrent.RejectedExecutionException){}
         }
-        if(messages.length()==0) {
-            body.addView(gap(55)); body.addView(ImageView(this).apply { setImageResource(R.drawable.nemesis_logo); scaleType=ImageView.ScaleType.CENTER_CROP; background=shape(pale,14); clipToOutline=true; contentDescription="Logo NEMESIS" }, LinearLayout.LayoutParams(dp(52),dp(52)).apply { gravity=Gravity.CENTER_HORIZONTAL })
-            body.addView(gap(12)); body.addView(label("Que souhaitez-vous faire ?",22f,strong,true).apply { gravity=Gravity.CENTER })
-            body.addView(gap(7)); body.addView(label(modeDescription(currentMode),14f,muted).apply { gravity=Gravity.CENTER })
-            if(currentMode!="chat") { body.addView(gap(14)); body.addView(label("Les outils sont exécutés sans confirmation. Les fichiers SSH et locaux sont distincts.",12f,muted).apply { gravity=Gravity.CENTER }) }
-        }
-        for(i in 0 until messages.length()) {
-            val item=messages.getJSONObject(i); val role=item.optString("role"); val text=item.optString("text")
-            val duration=if(item.isNull("duration_ms")) null else item.optLong("duration_ms")
-            val view=if(role=="tool") { if(currentMode=="code") toolCard(text) else compactTool(text,currentMode) } else bubble(role,text,id,item.optLong("id"),duration,item.optInt("rating"),item.optJSONArray("attachments"))
-            if(view!=null) { body.addView(view); body.addView(gap(if(role=="tool") 5 else 12)) }
-            if (role == "tool") {
-                val tool = try { JSONObject(text) } catch (_:Exception) { null }
-                val result = tool?.optJSONObject("result")
-                val path = if (tool?.optString("name") in listOf("write_file","edit","append","download_file") && result?.optBoolean("success") == true) result.optString("path") else ""
-                if (path.isNotBlank()) {
-                    body.addView(action("▤   $path    ›", white, primary) { showFile(path,id) }.apply { gravity=Gravity.CENTER_VERTICAL or Gravity.START; background=shape(white,14,line); contentDescription="Ouvrir le fichier $path" }); body.addView(gap(12))
+        fun bindRows(payload:JSONObject){
+            val items=payload.optJSONArray("messages")?:JSONArray();val incoming=payload.optJSONObject("groups")?:JSONObject();val gen=payload.optLong("messages_revision",revision)
+            for(k in incoming.keys()){val t=k.toLong();if(gen>=(groupRev[t]?:-1)){groups[t]=incoming.getJSONObject(k);groupRev[t]=gen}}
+            for(i in 0 until items.length()){val row=items.getJSONObject(i);val key=row.getLong("id");records[key]=row;tailId=maxOf(tailId,key)}
+            pendingTools.clear();for(g in groups.values){val p=g.optJSONArray("pending")?:continue;for(i in 0 until p.length())pendingTools.add(p.getLong(i))}
+            val last=records.lastEntry()?.value;val tailTurn=last?.optLong("turn");val active=busySession==id
+            fun kind(rec:JSONObject,g:JSONObject?):String{
+                val k=rec.getLong("id");val display=rec.optString("display",rec.optString("role"));if(rec.optString("role")=="assistant" && rec.optString("phase").isEmpty() && rec.optLong("turn")>0 && g!=null && k<g.optLong("last_tool")){return if(k==g.optLong("intro") && k<g.optLong("first"))"intro" else "note"};return display
+            }
+            val order=linkedSetOf<Long>();val kinds=mutableMapOf<Long,String>()
+            for((key,rec) in records){val t=rec.optLong("turn");val g=groups[t];val k=kind(rec,g);kinds[key]=k
+                if(modern && k!="user" && g!=null && g.optInt("items")>0 && key>=g.optLong("first"))order.add(-1L-t)
+                if(!modern || k !in setOf("tool","note"))order.add(key)
+            }
+            val copyKey=if(!active && last!=null && kinds[last.optLong("id")]=="answer")last.optLong("id") else -1L
+            for(k in slots.keys.toList())if(k !in order){rows.removeView(slots.remove(k));bands.remove(k);rendered.remove(k)}
+            for((index,k) in order.withIndex()){
+                val slot=slots.getOrPut(k){column().also{it.tag=k}}
+                if(slot.parent!==rows)rows.addView(slot,index)else if(rows.getChildAt(index)!==slot){rows.removeView(slot);rows.addView(slot,index)}
+                if(k<0){val t=-1L-k;val g=groups[t]?:continue;val band=bands.getOrPut(k){TurnActivityBand(this,scroll::inspectControl,{page,cb->readActivity("activity_page",t,page.toLong(),cb)},{key,cb->readActivity("activity_detail",t,key,cb)}).also{slot.addView(it);slot.addView(gap(4))}};band.bind(g,active && tailTurn==t);continue}
+                val rec=records[k]?:continue;val role=rec.getString("role");val txt=rec.optString("text");val g=groups[rec.optLong("turn")];val kind=kinds[k];val final=kind=="answer" && g?.optLong("last_answer")==k
+                val files=if(modern && final)g?.optJSONArray("files") else null;val signature="$role/$kind/${k==copyKey}/${files?.toString().orEmpty()}"+(if(role=="tool")txt else "");if(rendered[k]==signature)continue
+                rendered[k]=signature;slot.removeAllViews();val duration=if(rec.isNull("duration_ms"))null else rec.optLong("duration_ms")
+                if(role=="tool"){legacyMemoryTool(txt)?.let{slot.addView(it);slot.addView(gap(5))};continue}
+                slot.addView(bubble(role,txt,id,k,duration,rec.optInt("rating"),rec.optJSONArray("attachments"),k==copyKey))
+                if(modern && kind=="unconfirmed")slot.addView(label("Aucune création de fichier enregistrée après cette annonce.",12f,muted))
+                if(files!=null && files.length()>0){
+                    val artifacts=column();slot.addView(artifacts);var nextFile=0
+                    fun moreFiles(count:Int){val until=minOf(files.length(),nextFile+count);while(nextFile<until){val f=files.getString(nextFile++);artifacts.addView(artifactTile(f){openLibraryFile(place("session",id),f)});artifacts.addView(gap(6))};if(nextFile<files.length()){val more=action("Afficher d’autres fichiers (${files.length()-nextFile})",Color.TRANSPARENT,primary){};more.setOnClickListener{scroll.inspectHere();artifacts.removeView(more);moreFiles(6)};artifacts.addView(more)}};moreFiles(2)
                 }
+                if(modern && k==copyKey){val foot=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL};foot.addView(iconButton("copy","Copier la réponse",muted){(getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText("Réponse NEMESIS",txt));toast("Réponse copiée")},LinearLayout.LayoutParams(dp(44),dp(44)));if(duration!=null){val sec=(duration+500)/1000;val d=if(sec<60)"${sec} s" else "${sec/60} min ${sec%60} s";foot.addView(label(d,11f,muted).apply{contentDescription="Durée de la tâche : $d"})};slot.addView(foot)}
+                slot.addView(gap(if(kind=="intro")2 else 10))
             }
+            val blank=records.isEmpty() && !active;empty.visibility=if(blank)View.VISIBLE else View.GONE;body.gravity=if(blank)Gravity.CENTER else Gravity.TOP
+            if(!newDraft)historyVisible[id]=maxOf(historyVisible[id]?:20,records.size,payload.optInt("raw_span"))
         }
-        if(busy && busySession == id && pendingPreview != null) {
-            val recorded = (0 until messages.length()).any { i ->
-                val m = messages.getJSONObject(i); m.optString("role") == "user" && m.optString("text") == pendingPreview
+        bindRows(session);scroll.restore(position);activeTranscript=scroll;transcriptKey=id
+        loadOlder=older@{
+            if(!previousButton.isEnabled || rows.childCount==0)return@older
+            val before=records.firstKey();val ticket=++chatLoadSerial;chatLoadingId=id;previousButton.isEnabled=false
+            try{chatLoader.execute{
+                val page=try{JSONObject(py.callAttr("earlier_messages",id,before,true).toString())}catch(_:Exception){null}
+                runOnUiThread apply@{
+                    if(isFinishing || isDestroyed || ticket!=chatLoadSerial || activeTranscript!==scroll || !scroll.isAttachedToWindow || screen!="chat")return@apply
+                    chatLoadingId=null;previousButton.isEnabled=true
+                    if(page==null){toast("Impossible de charger les messages précédents.");return@apply}
+                    scroll.beforeChange();bindRows(page);previous.visibility=if(page.optBoolean("more"))View.VISIBLE else View.GONE
+                }
+            }}catch(_:java.util.concurrent.RejectedExecutionException){chatLoadingId=null;previousButton.isEnabled=true}
+        }
+
+        val workPanel=column().apply{visibility=if(busySession==id)View.VISIBLE else View.GONE};body.addView(workPanel)
+        val draftUser=if(busySession==id && pendingPreview!=null && (0 until messages.length()).none{messages.getJSONObject(it).let{m->m.optString("role")=="user" && m.optString("text")==pendingPreview}})bubble("user",pendingPreview!!)else null
+        draftUser?.let{workPanel.addView(it)}
+        val status=label("NEMESIS travaille…",13f,primary,true);workPanel.addView(status);workPanel.addView(gap(8))
+        val live=label("",15f,strong).apply{this.id=R.id.chat_live;setLineSpacing(dp(3).toFloat(),1f);visibility=View.GONE};workPanel.addView(live);workPanel.addView(gap(10))
+        var syncControls:()->Unit={};var uncertain=session.optInt("uncertain")
+        if(!newDraft){
+            val handler=android.os.Handler(android.os.Looper.getMainLooper());var last="";var working=busySession==id;var catchUp=false
+            fun current()=screen=="chat" && currentSession==id && activeTranscript===scroll && scroll.isAttachedToWindow && !isFinishing && !isDestroyed
+            // A bounded live tail is not a stable document: once its prefix rolls off, a fixed pixel Y
+            // would point at different words. Keep the excerpt being read until the reader leaves it.
+            var waitingReader=false;lateinit var update:Runnable
+            fun readingLive()=!scroll.following && workPanel.isShown && live.isShown && scroll.scrollY+scroll.height>workPanel.top+live.top
+            fun keepExcerpt(task:Runnable):Boolean{
+                if(!readingLive())return false
+                if(busySession==id)handler.postDelayed(task,300)else{waitingReader=true;syncControls()}
+                return true
             }
-            if(!recorded) { body.addView(bubble("user", pendingPreview!!)); body.addView(gap(12)) }
-        }
-        if(busy && busySession == id) {
-            val status = label("NEMESIS réfléchit…",13f,primary,true)
-            val live = label("",15f,strong).apply { setLineSpacing(dp(3).toFloat(),1f); visibility=View.GONE }
-            body.addView(status); body.addView(gap(8)); body.addView(live); body.addView(gap(10))
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
-            var last = ""
-            var readInFlight = false
-            val update = object : Runnable {
-                override fun run() {
-                    if (screen != "chat" || currentSession != id || !live.isAttachedToWindow) return
-                    if (!busy || busySession != id) {
-                        JobRunner.takeError()?.let { toast(it) }
-                        showChat(id,scroll.scrollY); return
-                    }
-                    status.text="NEMESIS réfléchit" + ".".repeat(((android.os.SystemClock.uptimeMillis()/500)%4).toInt())
-                    if (!readInFlight) {
-                        readInFlight = true
-                        try { streamReader.execute {
-                            val currentRevision = try { py.callAttr("message_revision",id).toString().toLong() } catch (_:Exception) { messageRevision }
-                            val snapshot = try { JSONObject(py.callAttr("live_progress",id,12_000).toString()) } catch (_:Exception) { JSONObject() }
-                            handler.post {
-                                readInFlight = false
-                                if (screen == "chat" && currentSession == id && live.isAttachedToWindow && busy && busySession == id) {
-                                    if (currentRevision != messageRevision) { if(chatLoadingId != id) showChat(id,scroll.scrollY) }
-                                    else {
-                                        val raw = snapshot.optString("text", "")
-                                        // SQLite counts Unicode codepoints, Android measures UTF-16 units.
-                                        var start=(raw.length-12_000).coerceAtLeast(0)
-                                        if(start>0 && start<raw.length && Character.isLowSurrogate(raw[start]) && Character.isHighSurrogate(raw[start-1])) start++
-                                        val partial = if (snapshot.optBoolean("truncated",false) || start>0) "Aperçu de la fin du flux — la réponse complète est conservée.\n\n" + raw.substring(start) else raw
-                                        if (partial != last) {
-                                            last = partial; live.visibility = if(partial.isBlank()) View.GONE else View.VISIBLE
-                                            // A bounded preview avoids re-laying out the entire growing response on every frame.
-                                            // Never drag the reader down while new text arrives.
-                                            markdown.setMarkdown(live,partial)
-                                        }
-                                    }
-                                }
+            val updateShortcut=scroll.positionChanged
+            scroll.positionChanged={updateShortcut();if(waitingReader && !readingLive() && current()){waitingReader=false;handler.post(update)}}
+            update=object:Runnable{
+                override fun run(){
+                    if(!current() || keepExcerpt(this))return
+                    val after=tailId;val pend=JSONArray(pendingTools.takeLast(64)).toString();val old=revision;val finished=busySession!=id;val force=catchUp || finished;catchUp=false
+                    try{streamReader.execute{
+                        val snapshot=try{
+                            val changed=force || py.callAttr("message_revision",id).toString().toLong()!=old
+                            val delta=if(changed)JSONObject(py.callAttr("timeline_delta",id,after,pend,true).toString())else null
+                            val text=if(finished)JSONObject() else JSONObject(py.callAttr("live_progress",id,12_000).toString())
+                            Pair(delta,text)
+                        }catch(_:Exception){null}
+                        handler.post apply@{
+                            if(!current() || keepExcerpt(this))return@apply
+                            if(snapshot==null){if(!finished || working)handler.postDelayed(this,700);return@apply}
+                            val (delta,progress)=snapshot;scroll.beforeChange()
+                            if(delta!=null && delta.optBoolean("ok")){
+                                val newRows=delta.optJSONArray("messages")?:JSONArray();bindRows(delta);revision=delta.optLong("messages_revision");catchUp=delta.optBoolean("more")
+                                if((0 until newRows.length()).any{newRows.getJSONObject(it).optString("role")=="user"})draftUser?.visibility=View.GONE
+                                root.findViewById<TextView>(R.id.chat_title)?.text=delta.optString("title")
+                                uncertain=delta.optInt("uncertain")
                             }
-                        } } catch (_:java.util.concurrent.RejectedExecutionException) { readInFlight = false }
-                    }
-                    handler.postDelayed(this,if (last.length >= 10_000) 1_000L else 350L)
+                            val active=busySession==id
+                            // If the job finished during this asynchronous read, fetch its committed final row before hiding the live output.
+                            if(!finished && !active){handler.post(this);return@apply}
+                            if(finished && !active && !catchUp){
+                                workPanel.visibility=View.GONE;syncControls();if(working){JobRunner.takeError()?.let{toast(it)};working=false
+                                    if(uncertain!=0 && InferenceStore.engine(this@MainActivity)==InferenceStore.NEM)showChat(id)
+                                };return@apply
+                            }
+                            working=active;workPanel.visibility=View.VISIBLE
+                            val grouped=modern && (groups[records.lastEntry()?.value?.optLong("turn")]?.optInt("count")?:0)>0
+                            if(grouped){workPanel.visibility=View.GONE;live.visibility=View.GONE;last=""}else{status.text="NEMESIS rédige…"}
+                            val raw=progress.optString("text","");var first=(raw.length-12000).coerceAtLeast(0);if(first>0 && Character.isLowSurrogate(raw[first]))first++
+                            val partial=if(progress.optBoolean("truncated")||first>0)"Aperçu de la fin du flux — la réponse complète est conservée.\n\n"+raw.substring(first)else raw
+                            if(!grouped && partial!=last && (partial.isNotEmpty() || delta!=null)){
+                                // Plain live text avoids reparsing incomplete Markdown and laying out tables on every token.
+                                last=partial;live.text=partial;live.visibility=if(partial.isBlank())View.GONE else View.VISIBLE
+                            }
+                            handler.postDelayed(this,if(catchUp)0L else if(last.length>9000)550L else 220L)
+                        }
+                    }}catch(_:java.util.concurrent.RejectedExecutionException){}
                 }
             }
-            live.postDelayed(update,350)
+            scroll.post(update)
+            scroll.addOnAttachStateChangeListener(object:View.OnAttachStateChangeListener{override fun onViewAttachedToWindow(v:View){};override fun onViewDetachedFromWindow(v:View){handler.removeCallbacks(update)}})
         }
-        scroll.post { if(preservedScrollY!=null) scroll.scrollTo(0,preservedScrollY) else scroll.fullScroll(View.FOCUS_DOWN) }
-        val compose=column().apply { setBackgroundColor(canvas); setPadding(dp(16),dp(6),dp(16),dp(10)) }
-        if(session.optInt("uncertain")==1 && !busy) {
+        val short=resources.configuration.screenHeightDp<460
+        val compose=column().apply{setBackgroundColor(canvas);setPadding(dp(if(short)10 else 14),dp(4),dp(if(short)10 else 14),dp(if(short)4 else 8))}
+        val inference=InferenceStore.engine(this)
+        if(inference==InferenceStore.OFF && !busy){
+            compose.addView(action("Choisir un moteur d’inférence",pale,primary){startActivityForResult(Intent(this,InferenceActivity::class.java),619)});compose.addView(gap(6))
+        }
+        if(inference==InferenceStore.NEM && session.optInt("uncertain")==1 && !busy) {
             compose.addView(action("Vérifier la page DeepSeek actuelle",pale,primary) {
                 // Do not navigate: a security challenge may be on the live page.
                 startActivity(Intent(this, com.nemap.android.BrowserActivity::class.java))
@@ -1025,44 +862,53 @@ menu.addView(search);menu.addView(gap(6))
         if(pending.isNotEmpty()) for(item in pending.toList()) {
             compose.addView(attachmentCard(item) { attachments[id]?.remove(item); File(item.optString("path")).delete(); showChat(id) }); compose.addView(gap(6))
         }
-        val box=column().apply { background=shape(white,22,line); setPadding(dp(7),dp(4),dp(7),dp(6)); elevation=dp(2).toFloat() }
+        val box=column().apply { background=shape(white,21,line); setPadding(dp(8),dp(6),dp(8),dp(5)); elevation=dp(1).toFloat() }
         val input=EditText(this).apply {
-            hint="Écrivez à NEMESIS…"; textSize=15f; setTextColor(strong); setHintTextColor(muted); background=null
-            setPadding(dp(12),dp(10),dp(12),dp(5)); minLines=1; maxLines=5; setText(drafts[id] ?: "")
+            this.id=R.id.chat_input; hint="Écrivez à NEMESIS…";inputType=android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES; textSize=16f; setTextColor(strong); setHintTextColor(muted); background=null
+            setPadding(dp(12),dp(10),dp(12),dp(5)); minLines=1; maxLines=if(short)2 else 5; setText(drafts[id] ?: "")
             isEnabled=!busy
             addTextChangedListener(object:TextWatcher { override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int){}; override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int){drafts[id]=s?.toString()?:""}; override fun afterTextChanged(s:Editable?){} })
         }
         box.addView(input,LinearLayout.LayoutParams(-1,-2))
         val controls=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
-        controls.addView(action("＋",Color.TRANSPARENT,primary) { attachmentMenu(id) }.apply { textSize=23f; contentDescription="Ajouter une pièce jointe"; isEnabled=!busy },LinearLayout.LayoutParams(dp(48),dp(48)))
-        controls.addView(label(modeName(currentMode)+"  ·  DeepSeek",12f,muted,true),LinearLayout.LayoutParams(0,-2,1f))
+        controls.addView(iconButton("plus","Ajouter une pièce jointe",muted){val target=if(newDraft)materializeDraft(id,currentMode,currentProjectId)?:return@iconButton else id;if(newDraft)showChat(target);attachmentMenu(target)}.apply{isEnabled=!busy},LinearLayout.LayoutParams(dp(48),dp(48)))
+        controls.addView(action(InferenceStore.title(this)+"  ▾",Color.TRANSPARENT,muted){startActivityForResult(Intent(this,InferenceActivity::class.java),619)}.apply{contentDescription="Choisir le moteur d’inférence";gravity=Gravity.CENTER_VERTICAL or Gravity.START;textSize=13f;maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END;isEnabled=!busy},LinearLayout.LayoutParams(0,dp(48),1f))
         val send=action(if(busy && busySession==id) "■" else "↑",primary,white) {
             if (busy && busySession==id) { py.callAttr("cancel"); toast("Arrêt demandé…"); return@action }
             val text=input.text.toString().trim(); val list=attachments[id]?.toList() ?: emptyList()
             if((text.isNotEmpty() || list.isNotEmpty()) && !busy) {
-                drafts[id]=""; attachments.remove(id); val json=JSONArray(); list.forEach { json.put(it) }
+                val target=if(newDraft)materializeDraft(id,currentMode,currentProjectId)?:return@action else id
+                if(target==id)scroll.followEnd();drafts[target]="";attachments.remove(target);val json=JSONArray();list.forEach{json.put(it)}
                 (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(input.windowToken,0)
-                val previewText = if(text.isBlank()) "Analyse les pièces jointes." else text
-                val preview = previewText
-                if (JobRunner.start(applicationContext,id,text,json.toString(),preview)) showChat(id)
+                val preview=if(text.isBlank())"Analyse les pièces jointes." else text
+                val started=JobRunner.start(applicationContext,target,text,json.toString(),preview,onUnsent={error->
+                    drafts[target]=text;if(list.isNotEmpty())attachments[target]=list.toMutableList();if(!isDestroyed&&!isFinishing&&currentSession==target){toast(error);showChat(target)}
+                });if(!started){drafts[target]=text;if(list.isNotEmpty())attachments[target]=list.toMutableList()};showChat(target)
 
             }
         }.apply {
             textSize=20f; setPadding(0,0,0,0); minimumHeight=0; minHeight=0
             background=shape(primary,99); importantForAccessibility=View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            isEnabled=(busy && busySession==id) || (!busy && session.optInt("uncertain")!=1); alpha=if(isEnabled) 1f else .45f
+            isEnabled=(busy && busySession==id) || (!busy && inference!=InferenceStore.OFF && (inference!=InferenceStore.NEM || session.optInt("uncertain")!=1)); alpha=if(isEnabled) 1f else .45f
         }
         val sendTarget=FrameLayout(this).apply {
             contentDescription=if(busy && busySession==id) "Arrêter la tâche" else "Envoyer le message"; isClickable=true; isFocusable=true
             isEnabled=send.isEnabled; setOnClickListener { send.performClick() }
             addView(send,FrameLayout.LayoutParams(dp(38),dp(38),Gravity.CENTER))
         }
+        fun updateSend(){val ok=(busy&&busySession==id)||(!busy && inference!=InferenceStore.OFF && (inference!=InferenceStore.NEM||uncertain!=1) && (input.text.isNotBlank()||pending.isNotEmpty()));send.isEnabled=ok;sendTarget.isEnabled=ok;send.alpha=if(ok)1f else .43f}
+        syncControls={
+            input.isEnabled=!busy;controls.getChildAt(0).isEnabled=!busy;controls.getChildAt(1).isEnabled=!busy
+            send.text=if(busySession==id)"■" else "↑";sendTarget.contentDescription=if(busySession==id)"Arrêter la tâche" else "Envoyer le message";updateSend()
+        }
+        if(busy && busySession!=id)JobRunner.whenIdle{if(activeTranscript===scroll && scroll.isAttachedToWindow)syncControls()}
+        input.addTextChangedListener(object:TextWatcher{override fun beforeTextChanged(s:CharSequence?,st:Int,c:Int,a:Int){};override fun onTextChanged(s:CharSequence?,st:Int,b:Int,c:Int){updateSend()};override fun afterTextChanged(s:Editable?){}});updateSend()
         controls.addView(sendTarget,LinearLayout.LayoutParams(dp(48),dp(48))); box.addView(controls); compose.addView(box)
-        compose.addView(label(if(session.optInt("uncertain")==1) "Reprenez la discussion avant d’envoyer ; le dernier message a peut-être été transmis." else "NEMESIS peut se tromper. Vérifiez les informations importantes.",11f,muted).apply { gravity=Gravity.CENTER; setPadding(0,dp(7),0,0) })
+        if(!short || (inference==InferenceStore.NEM&&session.optInt("uncertain")==1)) compose.addView(label(if(inference==InferenceStore.NEM && session.optInt("uncertain")==1) "Reprenez la discussion avant d’envoyer ; le dernier message a peut-être été transmis." else "NEMESIS peut se tromper. Vérifiez les informations importantes.",11f,muted).apply { gravity=Gravity.CENTER; setPadding(0,dp(7),0,0) })
         val composeParams=LinearLayout.LayoutParams(if(isWideLayout())wideContentWidthPx() else -1,-2)
         if(isWideLayout()) composeParams.gravity=Gravity.CENTER_HORIZONTAL
         root.addView(compose,composeParams)
-        root.addView(bottomNav(if(currentMode=="code") "code" else "agent"))
+        // Keep the reading area and composer visible when the keyboard opens.
     }
     /** Compact attachment cards remain inside the corresponding message bubble. */
     private fun attachmentCard(item:JSONObject, remove:(()->Unit)?=null):View {
@@ -1121,12 +967,13 @@ menu.addView(search);menu.addView(gap(6))
     private fun attachmentMenu(id:String) {
         val session=try { JSONObject(py.callAttr("get_session",id).toString()) } catch(_:Exception) { JSONObject() }
         val mode=session.optString("mode",currentMode)
-        sheet("Ajouter", when(mode) {
+        val harbor=InferenceStore.engine(this)==InferenceStore.TH
+        sheet("Ajouter", if(harbor) "Pièces jointes pour TokenHarbor, selon les réglages du modèle." else when(mode) {
             "chat" -> "Joindre un fichier à cette discussion."
             "code" -> "GitHub et Git utilisent le shell Linux sélectionné; aucun connecteur ni jeton GitHub n’est intégré à l’application."
             else -> "Pièces jointes et outils de travail pour cette discussion."
         }) { body, dialog ->
-            if(mode=="work") {
+            if(!harbor && mode=="work") {
                 val connector="google_workspace"
                 val status=try { JSONObject(py.callAttr("connector_status",connector).toString()) } catch(_:Exception) { JSONObject() }
                 val active=try { py.callAttr("connector_active",id,connector).toString()=="true" } catch(_:Exception) { false }
@@ -1139,12 +986,12 @@ menu.addView(search);menu.addView(gap(6))
                         dialog.dismiss(); toast(if(next) "Google Workspace activé pour cette discussion" else "Google Workspace désactivé")
                     }
                 }); body.addView(gap(8))
-            } else if(mode=="code") {
+            } else if(!harbor && mode=="code") {
                 body.addView(sheetRow("Environnement Linux", "Ouvrir Alpine/Debian/SSH et configurer gh/git dans le terminal") {
                     dialog.dismiss(); showExecutionEnvironments()
                 }); body.addView(gap(8))
             }
-            body.addView(sheetRow("Choisir un fichier",if((attachments[id]?.size ?: 0)>=4) "Maximum 4 fichiers par message" else "PDF, images et documents") {
+            body.addView(sheetRow("Choisir un fichier",if((attachments[id]?.size ?: 0)>=4) "Maximum 4 fichiers par message" else if(harbor) "Images, PDF, audio ou texte autorisés · 8 Mio cumulés" else "PDF, images et documents") {
                 dialog.dismiss()
                 if((attachments[id]?.size ?: 0)>=4) { toast("Maximum 4 pièces jointes."); return@sheetRow }
                 pickerSession=id
@@ -1239,56 +1086,42 @@ menu.addView(search);menu.addView(gap(6))
             body.addView(action(if(old.optBoolean("configured")) "Reconnecter Google" else "Se connecter avec Google",primary,white) { dialog.dismiss(); googleSignIn() })
         }
     }
+    private fun volumeId()=py.callAttr("volume_identity").toString()
+    private fun place(kind:String,key:String="")=Place(kind,key,volumeId())
+    private fun envTitle(env:String)=when{env=="alpine"->"Alpine Linux";env=="debian"->"Debian Linux";env.startsWith("ssh:")->"Serveur SSH";else->"Linux inactif"}
     private fun chooseWorkspaceTarget() {
-        val sessions=JSONArray(py.callAttr("list_sessions").toString())
-        sheet("Importer dans un workspace", "Le fichier sera copié dans l’espace local choisi, sans être joint ni envoyé dans une discussion.") { body, dialog ->
-            var count=0
-            for(i in 0 until sessions.length()) {
-                val session=sessions.getJSONObject(i); val mode=session.optString("mode")
-                if(mode!="work" && mode!="code") continue
-                count++; val id=session.optString("id")
-                body.addView(sheetRow(session.optString("title"),modeName(mode)+" · workspace de cette discussion") { dialog.dismiss(); chooseWorkspaceUpload(id) }); body.addView(gap(8))
-            }
-            if(count==0) body.addView(label("Créez d’abord une discussion Work ou Code pour disposer d’un workspace.",14f,muted))
+        val env=volumeId();if(env=="none"){showExecutionEnvironments();return}
+        val sessions=JSONArray(py.callAttr("list_sessions").toString());val projects=JSONArray(py.callAttr("project_list").toString())
+        sheet("Importer un fichier","Choisissez le dossier Linux de destination. Cela n’envoie aucun message."){body,dialog->
+            fun row(title:String,sub:String,p:Place){body.addView(itemRow("files",title,sub){dialog.dismiss();chooseImport(p)});body.addView(gap(6))}
+            row("Terminal Linux",envTitle(env),Place("Terminal","",env))
+            for(i in 0 until projects.length()){val it=projects.getJSONObject(i);row(it.optString("name"),"Projet",Place("project",it.getString("id"),env))}
+            for(i in 0 until sessions.length()){val it=sessions.getJSONObject(i);if(it.isNull("project_id"))row(it.optString("title"),modeName(it.optString("mode")),Place("session",it.getString("id"),env))}
         }
     }
-    private fun chooseWorkspaceUpload(id:String) {
-        workspaceUploadSession=id
-        val intent=Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="*/*" }
-        try { startActivityForResult(intent,304) } catch(_:Exception) { workspaceUploadSession=null; toast("Sélecteur de fichiers indisponible.") }
+    private fun chooseImport(p:Place){
+        if(p.env=="none"){showExecutionEnvironments();return};uploadPlace=p
+        try{startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{addCategory(Intent.CATEGORY_OPENABLE);type="*/*"},304)}catch(_:Exception){uploadPlace=null;toast("Sélecteur de fichiers indisponible.")}
     }
-    private fun showFiles() {
-        screen="files"; currentSession=null; frame(); root.addView(topBar("Fichiers","Espaces de travail")); root.addView(separator())
-        val (_,body)=scrollArea(20); body.addView(gap(12)); body.addView(label("Espaces de travail",25f,strong,true)); body.addView(gap(6))
-        body.addView(label("Fichiers Work et Code, classés par discussion.",14f,muted)); body.addView(gap(14))
-        body.addView(action("↑   Importer dans un workspace",pale,primary) { chooseWorkspaceTarget() }); body.addView(gap(18))
-        val sessions=JSONArray(py.callAttr("list_sessions").toString()); var shown=0
-        for(i in 0 until sessions.length()) {
-            val session=sessions.getJSONObject(i); val id=session.optString("id"); val mode=session.optString("mode")
-            if(mode != "work" && mode != "code") continue
-            val files=try { JSONArray(py.callAttr("list_files",id).toString()) } catch (_:Exception) { JSONArray() }
-            if(files.length()==0) continue
-            shown++
-            body.addView(sheetRow(session.optString("title"), modeName(mode)+" · "+files.length()+" fichier(s)") { showSessionFiles(id) }); body.addView(gap(8))
-        }
-        val legacy=JSONArray(py.callAttr("list_files").toString())
-        for(i in 0 until legacy.length()) {
-            shown++; val name=legacy.getJSONObject(i).optString("name")
-            body.addView(sheetRow(name,"Ancien espace privé") { showFile(name) }); body.addView(gap(8))
-        }
-        if(shown==0) body.addView(label("Aucun fichier pour le moment.",14f,muted))
-        root.addView(bottomNav("files"))
+    private fun sizeLabel(value:Long):String=when{value<1024L->"$value o";value<1048576L->"${(value+1023)/1024} Kio";else->String.format(java.util.Locale.FRENCH,"%.1f Mio",value/1048576.0)}
+    private fun showFiles(){
+        screen="files";currentSession=null;currentProjectId=null;frame();root.addView(topBar("Fichiers","Bibliothèque"));root.addView(separator());val (_,body)=scrollArea(22)
+        val env=volumeId();body.addView(gap(10));body.addView(eyebrow("VOLUME LINUX"));body.addView(gap(10));body.addView(displayTitle("Vos fichiers",34f));body.addView(gap(7));body.addView(label("Retrouvez les fichiers créés dans Linux. Exportez une copie vers Téléchargements quand vous en avez besoin.",14.5f,muted));body.addView(gap(16))
+        val status=LinearLayout(this).apply{gravity=Gravity.CENTER_VERTICAL};status.addView(label(envTitle(env),12f,primary,true).apply{background=shape(pale,14);setPadding(dp(11),dp(5),dp(11),dp(5))});status.addView(View(this),LinearLayout.LayoutParams(0,1,1f));status.addView(action(if(env=="none")"Choisir un environnement" else "Importer un fichier",Color.TRANSPARENT,primary){if(env=="none")showExecutionEnvironments()else chooseWorkspaceTarget()});body.addView(status);body.addView(gap(10));body.addView(separator());body.addView(gap(18));body.addView(eyebrow("EMPLACEMENTS"));body.addView(gap(10));val list=column();body.addView(list);list.addView(label("Lecture du volume…",14f,muted));root.addView(bottomNav("files"))
+        Thread{try{val groups=JSONArray(py.callAttr("library_index").toString());runOnUiThread{if(!list.isAttachedToWindow)return@runOnUiThread;list.removeAllViews();for(i in 0 until groups.length()){val g=groups.getJSONObject(i);val n=g.optInt("count");val caption=if(n<0)"Sur le serveur SSH" else "${n}${if(g.optBoolean("more"))"+" else ""} fichier${if(n==1)"" else "s"}";val place=Place(g.getString("kind"),g.optString("key"),env);val title=g.optString("title");list.addView(itemRow("files",title,g.optString("caption")+" · "+caption){showGroup(place,title)});list.addView(gap(7))};if(groups.length()==0){list.addView(itemRow("files","Aucun fichier pour le moment",if(env=="none")"Choisissez un environnement Linux pour commencer." else "Créez un fichier dans une discussion ou dans le terminal."){if(env=="none")showExecutionEnvironments()else showHome()})}}}catch(e:Exception){runOnUiThread{if(list.isAttachedToWindow){list.removeAllViews();list.addView(label("Lecture impossible : ${e.message}",14f,danger))}}}}.start()
     }
-    private fun showSessionFiles(id:String) {
-        val files=try { JSONArray(py.callAttr("list_files",id).toString()) } catch (e:Exception) { toast(e.message ?: "Espace indisponible"); return }
-        sheet("Workspace · fichiers", "Ces fichiers restent dans l’espace local de la discussion. L’import ne les joint pas au message et ne les envoie pas automatiquement à l’agent.") { body, dialog ->
-            body.addView(action("↑   Importer un fichier ici",pale,primary) { dialog.dismiss(); chooseWorkspaceUpload(id) }); body.addView(gap(12))
-            if(files.length()==0) body.addView(label("Aucun fichier pour le moment.",14f,muted))
-            for(i in 0 until files.length()) {
-                val item=files.getJSONObject(i); val name=item.optString("name")
-                body.addView(sheetRow(name, "${item.optLong("size")} octets") { dialog.dismiss(); showFile(name,id) }); body.addView(gap(8))
-            }
+    private fun showSessionFiles(id:String)=showGroup(place("session",id),"Fichiers de la discussion")
+    private fun showGroup(p:Place,title:String){
+        if(volumeId()!=p.env){toast("L’environnement a changé. Rouvrez Fichiers.");return}
+        sheet(title,envTitle(p.env)+" · Espace de travail"){body,dialog->
+            if(p.env!="none" && p.kind!="Recovered"){body.addView(action("Importer ici",pale,primary){dialog.dismiss();chooseImport(p)});body.addView(gap(7))}
+            if(p.env!="none" && p.kind in listOf("session","Terminal")){body.addView(action("Ouvrir le terminal",Color.TRANSPARENT,primary){dialog.dismiss();showExecutionTerminal(p.env.substringBefore(':'),if(p.kind=="session")p.key else null)});body.addView(gap(5))}
+            val files=column();body.addView(files);files.addView(label("Lecture des fichiers…",14f,muted))
+            Thread{try{val rows=JSONArray(py.callAttr("library_files",p.kind,p.key,p.env).toString());runOnUiThread{if(!dialog.isShowing)return@runOnUiThread;files.removeAllViews();for(i in 0 until rows.length()){val obj=rows.getJSONObject(i);val n=obj.getString("name");files.addView(itemRow("file",n,sizeLabel(obj.optLong("size"))){dialog.dismiss();openLibraryFile(p,n)});files.addView(gap(5))};if(rows.length()==0)files.addView(label("Ce dossier est vide.",14f,muted));if(rows.length()==200)files.addView(label("Affichage limité aux 200 premiers fichiers.",12f,muted))}}catch(e:Exception){runOnUiThread{if(dialog.isShowing){files.removeAllViews();files.addView(label(e.message?:"Lecture impossible",14f,danger))}}}}.start()
         }
+    }
+    private fun openLibraryFile(p:Place,name:String){
+        val owner=root;Thread{var temp:File?=null;try{val ext=File(name).extension.take(14).filter{it.isLetterOrDigit()};val f=File.createTempFile("ui-view-",if(ext.isBlank())".bin" else ".$ext",transferDir);temp=f;py.callAttr("library_snapshot",p.kind,p.key,name,f.path,p.env);runOnUiThread{if(!owner.isAttachedToWindow||isFinishing||isDestroyed)f.delete()else showFile(name,f)}}catch(e:Exception){temp?.delete();runOnUiThread{if(!isDestroyed)toast(e.message?:"Fichier inaccessible")}}}.start()
     }
     private fun docxText(file:File):String {
         java.util.zip.ZipFile(file).use { zip ->
@@ -1311,11 +1144,16 @@ menu.addView(search);menu.addView(gap(6))
             return result.toString().ifBlank { "Aucun texte à afficher." }
         }
     }
-    private fun showFile(name:String, sid:String?=null) {
-        val base=File(if(sid==null) py.callAttr("workspace_root").toString() else py.callAttr("workspace_root",sid).toString()).canonicalFile
-        val file=File(base,name).canonicalFile
-        if(!file.path.startsWith(base.path+File.separator)||!file.isFile) { toast("Fichier inaccessible"); return }
-        sheet(name,"Aperçu dans NEMESIS") { body, dialog ->
+    private fun showFile(name:String,file:File){
+        if(!temporary(file)||!file.isFile){toast("Aperçu indisponible");return};var exporting=false
+        val preview=sheet(File(name).name,"Aperçu · "+sizeLabel(file.length())) {body,dialog->
+            body.addView(action("Exporter vers Téléchargements",primary,white){
+                val mime=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase())?:"application/octet-stream"
+                try{selectedFile=file.path;exporting=true
+                    val downloads=android.provider.DocumentsContract.buildDocumentUri("com.android.externalstorage.documents","primary:Download")
+                    startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{addCategory(Intent.CATEGORY_OPENABLE);type=mime;putExtra(Intent.EXTRA_TITLE,File(name).name);putExtra(android.provider.DocumentsContract.EXTRA_INITIAL_URI,downloads)},301);dialog.dismiss()
+                }catch(_:Exception){selectedFile=null;exporting=false;toast("Sélecteur d’export indisponible")}
+            });body.addView(gap(14))
             try {
                 when (file.extension.lowercase()) {
                     "pdf" -> android.os.ParcelFileDescriptor.open(file,android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
@@ -1345,15 +1183,11 @@ menu.addView(search);menu.addView(gap(6))
                     else -> body.addView(label("Aperçu de ce format indisponible. Vous pouvez l’exporter.",14f,muted))
                 }
             } catch(e:Exception) { body.addView(label("Aperçu impossible : ${e.message ?: "fichier invalide"}",13f,danger)) }
-            body.addView(gap(14)); body.addView(action("Exporter",primary,white) {
-                dialog.dismiss(); selectedFile=file.path
-                val mime=android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "application/octet-stream"
-                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type=mime; putExtra(Intent.EXTRA_TITLE,file.name) },301)
-            })
-        }
+        };preview.setOnDismissListener{if(!exporting)file.delete()}
     }
     @Deprecated("Deprecated in Java") override fun onActivityResult(request:Int, result:Int, data:Intent?) {
         super.onActivityResult(request,result,data)
+        if(request==619){refreshCurrentScreen();return}
         if(request==303) {
             if(result==RESULT_OK && data!=null) {
                 try {
@@ -1376,70 +1210,14 @@ menu.addView(search);menu.addView(gap(6))
             return
         }
         val uri=data?.data
-        if(request==301 && result==RESULT_OK && uri!=null && selectedFile!=null) {
-            try { File(selectedFile!!).inputStream().use { source -> contentResolver.openOutputStream(uri)?.use { source.copyTo(it) } }; toast("Fichier exporté") } catch(_:Exception) { toast("Export impossible") }
-            selectedFile=null
-        }
-        if(request==305) {
-            val id=projectUploadId;projectUploadId=null
-            if(result!=RESULT_OK || uri==null || id==null)return
-            Thread {
-                var reserved:File?=null
-                try {
-                    var original="fichier";contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())original=it.getString(0)?:original}
-                    original=original.substringAfterLast('/').substringAfterLast('\\').replace(Regex("[\\u0000-\\u001F]"),"_").trim().trim('.').take(180).ifBlank{"fichier"}
-                    val directory=File(py.callAttr("project_root",id).toString()).canonicalFile
-                    if(!directory.exists()&&!directory.mkdirs())throw IllegalStateException("Impossible de préparer le dossier du projet")
-                    var target=File(directory,original);var suffix=2
-                    while(!target.createNewFile()){target=File(directory,"${File(original).nameWithoutExtension} ($suffix)"+(if(File(original).extension.isBlank())"" else ".${File(original).extension}"));suffix++;if(suffix>5000)throw IllegalStateException("Trop de fichiers portant ce nom")}
-                    reserved=target
-                    contentResolver.openInputStream(uri)?.use{input->target.outputStream().use{output->val buffer=ByteArray(65536);var total=0L;while(true){val n=input.read(buffer);if(n<0)break;total+=n;if(total>100L*1024*1024)throw IllegalArgumentException("Fichier limité à 100 Mo");output.write(buffer,0,n)}}}?:throw IllegalArgumentException("Fichier illisible")
-                    val copied=target.name;runOnUiThread{if(!isFinishing&&!isDestroyed){toast("Ajouté au projet : $copied");if(screen=="project")showProject(id)}}
-                }catch(e:Exception){reserved?.delete();runOnUiThread{if(!isFinishing&&!isDestroyed)toast(e.message?:"Import du projet impossible")}}
-            }.start();return
-        }
-        if(request==304) {
-            val id=workspaceUploadSession
-            workspaceUploadSession=null
-            if(result!=RESULT_OK || uri==null || id==null) { if(result!=RESULT_CANCELED) toast("Import annulé."); return }
-            Thread {
-                var reserved:File?=null
-                try {
-                    val session=JSONObject(py.callAttr("get_session",id).toString())
-                    val mode=session.optString("mode")
-                    if(mode!="work" && mode!="code") throw IllegalArgumentException("Le workspace n’est disponible qu’en mode Work ou Code.")
-                    var original="fichier"
-                    contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use { if(it.moveToFirst()) original=it.getString(0) ?: original }
-                    original=original.substringAfterLast('/').substringAfterLast('\\').replace(Regex("[\\u0000-\\u001F]"),"_").trim().trim('.').take(180).ifBlank { "fichier" }
-                    val ext=original.substringAfterLast('.',"").takeIf { it.isNotBlank() && original.contains('.') }
-                    val stem=if(ext==null) original else original.dropLast(ext.length+1).ifBlank { "fichier" }
-                    val directory=File(py.callAttr("workspace_prepare",id).toString()).canonicalFile
-                    if(!directory.exists() && !directory.mkdirs()) throw IllegalStateException("Impossible de préparer le workspace.")
-                    if(!directory.isDirectory) throw IllegalStateException("Workspace invalide.")
-                    var candidate=File(directory,original); var suffix=2
-                    while(!candidate.createNewFile()) {
-                        val name=if(ext==null) "$stem ($suffix)" else "$stem ($suffix).$ext"
-                        candidate=File(directory,name); suffix++
-                        if(suffix>10_000) throw IllegalStateException("Trop de fichiers portant ce nom.")
-                    }
-                    reserved=candidate
-                    contentResolver.openInputStream(uri)?.use { input -> candidate.outputStream().use { output ->
-                        val buffer=ByteArray(65536); var total=0L; val limit=100L*1024*1024
-                        while(true) { val n=input.read(buffer); if(n<0) break; total+=n; if(total>limit) throw IllegalArgumentException("Fichier trop volumineux (100 Mo maximum). "); output.write(buffer,0,n) }
-                    } } ?: throw IllegalArgumentException("Fichier illisible.")
-                    val copied=candidate
-                    runOnUiThread {
-                        if(isFinishing || isDestroyed) return@runOnUiThread
-                        toast("Copié dans le workspace : ${copied.name}. Demandez ensuite à l’agent de le traiter.")
-                        if(screen=="files") showFiles() else if(screen=="chat" && currentSession==id) showSessionFiles(id)
-                    }
-                } catch(e:Exception) {
-                    reserved?.delete()
-                    runOnUiThread { if(!isFinishing && !isDestroyed) toast(e.message ?: "Import impossible.") }
-                }
-            }.start()
-            return
-        }
+        if(request==301){val saved=selectedFile;selectedFile=null;val f=saved?.let{File(it)}?:return;if(!temporary(f))return
+            if(result!=RESULT_OK||uri==null){f.delete();return};Thread{try{f.inputStream().use{src->val out=contentResolver.openOutputStream(uri)?:throw java.io.IOException("Destination indisponible");out.use{src.copyTo(it)}};runOnUiThread{toast("Copie exportée")}}catch(_:Exception){runOnUiThread{toast("Export impossible")}}finally{f.delete()}}.start();return}
+        if(request==304){val pl=uploadPlace;uploadPlace=null;if(result!=RESULT_OK||uri==null||pl==null)return
+            Thread{var tmp:File?=null;try{
+                var name="fichier";contentResolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use{if(it.moveToFirst())name=it.getString(0)?:name};name=File(name.replace('\\','/')).name.filter{it.code>=32}.trim().trim('.').take(150).ifBlank{"fichier"}
+                val f=File.createTempFile("ui-import-",".tmp",transferDir);tmp=f;val input=contentResolver.openInputStream(uri)?:throw java.io.IOException("Fichier illisible");input.use{src->f.outputStream().use{out->val buf=ByteArray(65536);var total=0L;while(true){val n=src.read(buf);if(n<0)break;total+=n;if(total>100L*1024*1024)throw IllegalArgumentException("Limite : 100 Mio");out.write(buf,0,n)}}}
+                val copied=py.callAttr("library_import",pl.kind,pl.key,name,f.path,pl.env).toString();runOnUiThread{if(!isFinishing&&!isDestroyed){toast("Importé dans Linux : $copied");if(screen=="files")showFiles()else if(screen=="chat"&&currentSession==pl.key)showSessionFiles(pl.key)}}
+            }catch(e:Exception){runOnUiThread{if(!isDestroyed)toast(e.message?:"Import impossible")}}finally{tmp?.delete()}}.start();return}
         if(request==302 && result==RESULT_OK && uri!=null) {
             val id=pickerSession ?: return
             pickerSession=null
@@ -1479,28 +1257,18 @@ menu.addView(search);menu.addView(gap(6))
     }
     private fun showSettings() {
         screen="settings"; currentSession=null; frame(); root.addView(topBar("Paramètres","Connexion et environnement")); root.addView(separator())
-        val (_,body)=scrollArea(20); body.addView(gap(12)); body.addView(label("Paramètres",25f,strong,true)); body.addView(gap(8)); body.addView(label("Configurez votre assistant et votre espace de travail.",14f,muted)); body.addView(gap(22))
-        body.addView(gap(22))
+        val (_,body)=scrollArea(20); body.addView(gap(12)); body.addView(displayTitle("Paramètres",31f)); body.addView(gap(8)); body.addView(label("Configurez votre assistant et votre espace de travail.",14f,muted)); body.addView(gap(22))
         body.addView(label("ENVIRONNEMENT D’EXÉCUTION",11f,muted,true)); body.addView(gap(8))
-        body.addView(settingCard("Environnements Linux", "Alpine, Debian ou SSH distant pour les commandes et le terminal interactif.") { showExecutionEnvironments() }); body.addView(gap(10))
+        body.addView(settingCard("Environnements Linux", "Un même espace pour les commandes, les fichiers et le terminal.") { showExecutionEnvironments() }); body.addView(gap(10))
         val accessibility=AndroidComputerBridge.accessibilityEnabled()
         body.addView(settingCard("Contrôle des applications Android", if(accessibility) "Accessibilité activée · outils d’interface disponibles en Work et Code." else "Facultatif · autorisez NEMESIS dans Accessibilité pour les gestes et la lecture de l’interface.") { AndroidComputerBridge.openAccessibilitySettings() }); body.addView(gap(22))
-        body.addView(label("CONNEXION",11f,muted,true)); body.addView(gap(8))
-        body.addView(settingCard("Moteur · NemApi","Connexion DeepSeek et paramètres intégrés à NEMESIS.") { startActivity(Intent(this, com.nemap.android.MainActivity::class.java)) }); body.addView(gap(10))
+        body.addView(label("INTELLIGENCE ARTIFICIELLE",11f,muted,true)); body.addView(gap(8))
+        body.addView(settingCard("Moteur d’inférence","Actif : ${InferenceStore.title(this)} · Choisir ou configurer un moteur.") { startActivityForResult(Intent(this,InferenceActivity::class.java), 619) }); body.addView(gap(10))
         body.addView(settingCard("Redémarrer le moteur DOM","Si le moteur ne répond plus après une longue session. Cookies et discussions conservés, aucun message renvoyé.") { restartDomEngine() }); body.addView(gap(10))
         body.addView(settingCard("Connecteurs","Google Workspace pour Work; GitHub via gh/git dans le shell Linux. Aucun jeton GitHub stocké dans l’APK.") { showConnectors() }); body.addView(gap(10))
         body.addView(settingCard("GitHub dans l’environnement Linux", "Pour Code, utilisez gh/git dans Alpine, Debian ou le shell SSH. Authentifiez-vous depuis ce terminal; NEMESIS ne conserve aucun PAT GitHub.") { showExecutionEnvironments() }); body.addView(gap(10))
         body.addView(gap(24)); body.addView(label("ESPACE DE TRAVAIL",11f,muted,true)); body.addView(gap(8))
-        body.addView(settingCard("Fichiers locaux","Consulter les fichiers Work et Code par discussion.") { showFiles() }); body.addView(gap(18))
-        val setting = LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL; setPadding(dp(16),dp(12),dp(16),dp(12)); background=shape(white,16,line) }
-        val labels = column().apply { addView(label("Détails des outils",15f,strong,true)); addView(gap(4)); addView(label("Déplier automatiquement les paramètres et résultats.",13f,muted)) }
-        setting.addView(labels,LinearLayout.LayoutParams(0,-2,1f))
-        val toggle = Switch(this).apply {
-            isChecked=getSharedPreferences("display",MODE_PRIVATE).getBoolean("tool_details",false)
-            contentDescription="Déplier automatiquement les détails des outils"
-            setOnCheckedChangeListener { _, checked -> getSharedPreferences("display",MODE_PRIVATE).edit().putBoolean("tool_details",checked).apply() }
-        }
-        setting.addView(toggle); body.addView(setting); body.addView(gap(10))
+        body.addView(settingCard("Fichiers Linux","Consulter vos livrables ou exporter une copie dans Téléchargements.") { showFiles() }); body.addView(gap(18))
         body.addView(gap(14)); body.addView(label("PERSONNALISATION",11f,muted,true)); body.addView(gap(8))
         body.addView(settingCard("Instructions personnalisées","Adapter le style et les préférences de NEMESIS.") { editPersonalization() }); body.addView(gap(10))
         body.addView(settingCard("Mémoire", "Choisir les informations à retenir entre les discussions.") { showMemory() }); body.addView(gap(20))
@@ -1520,7 +1288,7 @@ menu.addView(search);menu.addView(gap(6))
         val state = try { executionState() } catch (e: Exception) { toast("État indisponible : ${e.message}"); return }
         val items = state.optJSONArray("items") ?: JSONArray()
         val active = state.optString("active", "")
-        sheet("Environnements", "Un seul shell actif à la fois. Les distributions s’installent uniquement sur demande; l’agent Bash et le Terminal utilisent le shell choisi.") { body, dialog ->
+        sheet("Environnements", if(File(filesDir,".shell-vm-private").isFile && active=="alpine") "Démo : Agent et Code utilisent Bash dans leur VM Alpine (root de l’invité). Les fichiers du workspace sont synchronisés. La console manuelle utilise aussi la VM ; hors discussion elle a son propre volume Terminal." else "Les commandes utilisent le Linux ou le compte SSH sélectionné. Les distributions s’installent uniquement sur demande.") { body, dialog ->
             body.addView(gap(8))
             for (i in 0 until items.length()) {
                 val item = items.optJSONObject(i) ?: continue
@@ -1560,7 +1328,7 @@ menu.addView(search);menu.addView(gap(6))
                         row.addView(action(toggleText,if(selected) Color.TRANSPARENT else primary,if(selected) danger else white) {
                             if (!installed) { toast("Installez ou configurez cet environnement d’abord."); return@action }
                             val result=JSONObject(py.callAttr("environment_set",if(selected) "" else id).toString())
-                            if(result.optBoolean("success")) { dialog.dismiss(); showExecutionEnvironments() } else toast(result.optString("error","Sélection impossible"))
+                            if(result.optBoolean("success")) { dialog.dismiss(); if(screen=="files")showFiles(); showExecutionEnvironments() } else toast(result.optString("error","Sélection impossible"))
                         }, LinearLayout.LayoutParams(0,dp(44),1f))
                         if (installed) {
                             row.addView(View(this),LinearLayout.LayoutParams(dp(8),1))
@@ -1666,6 +1434,29 @@ menu.addView(search);menu.addView(gap(6))
         }.start()
     }
 
+    /** Separate origin per thread. No bridge, cookies forwarded, redirects to third parties, or network fallback. */
+    fun showGuestPreview(sid:String){
+        if((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)==0 || currentSession!=sid || !File(filesDir,".shell-vm-private").isFile)return
+        val host="p-$sid.nemesis.invalid";val origin="https://$host/"
+        sheet("Aperçu Web · Code","Serveur du projet dans la VM Alpine · aucun port public"){body,dialog->
+            val web=WebView(this);web.contentDescription="Aperçu du serveur du projet";web.settings.apply{javaScriptEnabled=true;allowFileAccess=false;allowContentAccess=false;domStorageEnabled=false;blockNetworkLoads=true;setSupportMultipleWindows(false);javaScriptCanOpenWindowsAutomatically=false;cacheMode=android.webkit.WebSettings.LOAD_NO_CACHE}
+            web.webViewClient=object:WebViewClient(){
+                fun local(u:android.net.Uri)=u.scheme=="https" && u.host==host && u.port==-1 && u.userInfo==null
+                fun denied()=android.webkit.WebResourceResponse("text/plain","UTF-8",403,"Forbidden",mapOf("Cache-Control" to "no-store"),java.io.ByteArrayInputStream(ByteArray(0)))
+                override fun shouldOverrideUrlLoading(v:WebView?,req:android.webkit.WebResourceRequest)=!local(req.url)
+                override fun shouldInterceptRequest(v:WebView?,req:android.webkit.WebResourceRequest):android.webkit.WebResourceResponse{
+                    if(req.method!="GET" || !local(req.url))return denied()
+                    return try{val path=req.url.encodedPath.orEmpty().ifBlank{"/"}+req.url.encodedQuery?.let{"?$it"}.orEmpty();val r=JSONObject(py.callAttr("guest_preview_fetch",sid,path).toString());val status=r.optInt("status")
+                        if(!r.optBoolean("success") || (status !in 200..299 && status !in 400..599))denied() else {
+                            val mime=r.optString("mime").takeIf{it.matches(Regex("[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+"))}?:"application/octet-stream";val bytes=android.util.Base64.decode(r.getString("data"),android.util.Base64.DEFAULT)
+                            android.webkit.WebResourceResponse(mime,if(mime.startsWith("text/") || mime.contains("javascript") || mime.contains("json"))"UTF-8" else null,status,"Guest",mapOf("Cache-Control" to "no-store","X-Content-Type-Options" to "nosniff","Content-Security-Policy" to "default-src 'self' data:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"),java.io.ByteArrayInputStream(bytes))}
+                    }catch(_:Exception){denied()}
+                }
+            }
+            body.addView(web,LinearLayout.LayoutParams(-1,dp(510)));web.loadUrl(origin);dialog.setOnDismissListener{web.stopLoading();web.destroy()}
+        }
+    }
+
     fun showWebPreview(url:String) {
         if (!url.matches(Regex("http://127\\.0\\.0\\.1:[0-9]{1,5}"))) { toast("URL d’aperçu locale refusée."); return }
         sheet("Aperçu Web · Code", "Serveur local dans l’environnement Linux actif · $url") { body, dialog ->
@@ -1689,7 +1480,20 @@ menu.addView(search);menu.addView(gap(6))
         }
     }
 
-    private fun showExecutionTerminal(id:String) {
+    private fun showGuestConsole(env:String,scope:String?){
+        sheet("Console Bash · Alpine",if(scope==null) "Volume Terminal de la VM. Chaque exécution démarre dans /workspace. Scripts multilignes, sans PTY interactif." else "Même volume et même VM que cette discussion. Chaque exécution démarre dans /workspace. Scripts multilignes, sans PTY interactif."){body,dialog->
+            val input=formField("Commande ou script Bash",multiline=true).apply{typeface=Typeface.MONOSPACE;contentDescription="Commande Bash de la VM"};body.addView(input);body.addView(gap(6))
+            val result=label("",13f,strong).apply{typeface=Typeface.MONOSPACE;setTextIsSelectable(true)};lateinit var run:View
+            run=action("Exécuter",primary,white){val cmd=input.text.toString();if(cmd.isNotBlank() && run.isEnabled){run.isEnabled=false;result.text="Exécution dans la VM…";Thread{
+                val text=try{val r=JSONObject(py.callAttr("demo_console_run",env,scope.orEmpty(),cmd).toString());listOfNotNull(r.optString("output").take(16000).trimEnd().takeIf{it.isNotEmpty()},r.optString("error").takeIf{it.isNotBlank()},if(r.has("exit_code")) "Code de sortie : ${r.optInt("exit_code")}" else null).joinToString("\n")}catch(_:Exception){"Résultat non confirmé. Commande non rejouée."}
+                runOnUiThread{if(dialog.isShowing && !isDestroyed){result.text=text;run.isEnabled=true}}
+            }.start()}};body.addView(run);body.addView(gap(9));body.addView(result)
+        }
+    }
+
+    private fun showExecutionTerminal(id:String,scope:String?=currentSession) {
+        if((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0 && File(filesDir,".harbor-public-preview").isFile){if(id=="alpine" && File(filesDir,".shell-vm-private").isFile)showGuestConsole(id,scope) else toast("Aucune VM configurée pour ce choix sur la démo.");return}
+        val terminalScope=scope.orEmpty()
         val title = when(id) { "debian" -> "Terminal · Debian"; "ssh" -> "Terminal · SSH"; else -> "Terminal · Alpine" }
         sheet(title,"Session shell persistante avec PTY : commandes interactives, ANSI, historique et signaux clavier.") { body, dialog ->
             val status=label("Chargement du terminal…",11f,muted)
@@ -1748,7 +1552,7 @@ menu.addView(search);menu.addView(gap(6))
                     web.postDelayed({ if(!closed.get() && sessionId.get()==null) showStatus("Le shell met plus de temps à démarrer…") },8_000)
                     executor.execute {
                         try {
-                            val result=JSONObject(py.callAttr("environment_terminal_start",id,columns,rows).toString())
+                            val result=JSONObject(py.callAttr("environment_terminal_start",id,columns,rows,terminalScope).toString())
                             if(!result.optBoolean("success")) throw IllegalStateException(result.optString("error","Terminal indisponible"))
                             val sid=result.optString("session_id")
                             if(sid.isBlank()) throw IllegalStateException("Identifiant de session terminal manquant")
