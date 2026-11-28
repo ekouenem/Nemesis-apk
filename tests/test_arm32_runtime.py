@@ -25,6 +25,17 @@ class GuestLaunch(unittest.TestCase):
                 with rt._session_mounts(g,scratch,'debian') as mounts:self.assertEqual(pathlib.Path(mounts[1].split(':',1)[0]).read_text(),'nameserver 192.0.2.17\n')
             self.assertEqual(res.read_text(),'search custom\n');self.assertEqual(conf.read_bytes(),original)
 
+    def test_android_user_zero_alias_does_not_disable_mirror_or_allow_guest_links(self):
+        with tempfile.TemporaryDirectory() as t, patch.multiple(rt,_FILES_DIR='',_NATIVE_LIB_DIR='',_ANDROID_ABI='',_DNS_SERVERS=''), patch.object(rt,'_native_abi',return_value='armeabi-v7a'), patch.object(rt,'_dns_now',return_value=[]):
+            d=pathlib.Path(t);real=d/'data/data';real.mkdir(parents=True);alias=d/'data/user/0';alias.parent.mkdir();alias.symlink_to(real,target_is_directory=True)
+            rt.configure(str(alias/'app/files'),'/lib','armeabi-v7a');g=rt._target_path('alpine');etc=g/'etc/apk';etc.mkdir(parents=True);scratch=d/'tmp';scratch.mkdir()
+            file=etc/'repositories';original=b'https://dl-cdn.alpinelinux.org/alpine/v3.22/main\n';file.write_bytes(original)
+            with rt._session_mounts(g,scratch,'alpine') as mounts:
+                self.assertEqual(len(mounts),2);self.assertIn(b'http://127.0.0.1:',pathlib.Path(mounts[1].rsplit(':',1)[0]).read_bytes());self.assertEqual(file.read_bytes(),original)
+            external=d/'outside';file.rename(external);file.symlink_to(external)
+            with rt._session_mounts(g,scratch,'alpine') as mounts:self.assertEqual(mounts,[])
+            self.assertEqual(external.read_bytes(),original)
+
     def test_custom_only_mirror_does_not_open_listener(self):
         with tempfile.TemporaryDirectory() as t:
             d=pathlib.Path(t);(d/'etc/apk').mkdir(parents=True);(d/'etc/apk/repositories').write_text('https://mirror.example/\n')

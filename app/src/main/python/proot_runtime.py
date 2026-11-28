@@ -1258,7 +1258,10 @@ def preview_start(session_id,workspace,path,command,port,distro):
 
 def configure(files_dir, native_lib_dir, android_abi, dns_servers=""):
     global _FILES_DIR, _NATIVE_LIB_DIR, _ANDROID_ABI, _DNS_SERVERS
-    _FILES_DIR = str(files_dir)
+    # Oreo exposes /data/user/0 as a system-owned alias of /data/data. Resolve
+    # only the application-provided private root, not any untrusted guest child.
+    # Otherwise the repository confinement check skips every official mirror.
+    _FILES_DIR = str(Path(files_dir).resolve()) if files_dir else ""
     _NATIVE_LIB_DIR = str(native_lib_dir)
     _ANDROID_ABI = _native_abi(Path(native_lib_dir)/"libproot.so",android_abi)
     _DNS_SERVERS = str(dns_servers)
