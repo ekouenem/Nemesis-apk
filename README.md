@@ -1,55 +1,120 @@
-# NEMESIS Android — v0.1.0-beta.17.1
+# NEMESIS Android
 
-Préversion à installer manuellement, **Android 8.0 / API 26 minimum**. Le moteur d’inférence par défaut est NemApi ; TokenHarbor est un choix explicite dans les réglages. Ouvrir l’accueil ne lance ni le serveur NemApi ni sa WebView. La prochaine requête réveille le moteur choisi.
+**Votre agent IA personnel, directement sur Android.**
 
-## Installer ou mettre à jour
+NEMESIS Android rassemble le moteur Python de [NEMESIS-AGENT](https://github.com/teteekoue/NEMESIS-AGENT)
+et une intégration mobile de [NemApi](https://github.com/teteekoue/NemApi) dans une application Android
+native. L'agent, ses outils et son interface fonctionnent sur le téléphone ; NemApi relie les requêtes
+à une session web de modèle dans une WebView intégrée.
 
-La [page des releases](https://github.com/ekouenem/Nemesis-apk/releases) fait foi pour les versions publiées. La [beta.16 universelle](https://github.com/ekouenem/Nemesis-apk/releases/tag/v0.1.0-beta.16) reste disponible. Le correctif beta.17.1 est construit en trois variantes :
+> Le moteur d'agent est exécuté sur l'appareil, mais le modèle d'IA n'est pas embarqué : les requêtes
+> destinées au fournisseur sont transmises par la session web connectée.
 
-| Appareil | APK |
-| --- | --- |
-| Intel 32 ou 64 bits (`x86`, `x86_64`) | `NEMESIS-v0.1.0-beta.17.1-x86.apk` |
-| ARM 32 bits (`armeabi-v7a`) | `NEMESIS-v0.1.0-beta.17.1-armeabi-v7a.apk` |
-| ARM 64 bits (`arm64-v8a`) | `NEMESIS-v0.1.0-beta.17.1-arm64-v8a.apk` |
+**Gratuit et open source sous MIT.** NEMESIS et NemApi ne facturent pas l'utilisation au token et ne
+nécessitent pas de clé API fournisseur. Un compte fournisseur connecté et une connexion Internet restent
+nécessaires ; les offres, limites et conditions du fournisseur, ainsi que les coûts d'accès réseau ou de
+l'appareil, restent indépendants du projet.
 
-Avec ADB, `adb shell getprop ro.product.cpu.abilist` indique les ABI prises en charge par **l’OS**, pas seulement par le processeur. Installer **un seul APK par-dessus la version existante**, sans désinstaller ni effacer les données. Les builds `release` (`versionCode 22`, `targetSdk 28`) ne sont pas débogables. Ils conservent le certificat de développement historique pour permettre la mise à jour ; il ne s’agit pas d’une signature de production Google Play.
+## Deux projets réunis
 
-## Correctif beta.17.1
+- **NEMESIS** fournit le moteur d'agent Python adapté à Android : conversations, outils, mémoire,
+  workspaces et modes de travail.
+- **NemApi** fournit la passerelle vers le modèle web : l'application ouvre une session DeepSeek dans
+  sa WebView et échange avec elle à travers une API locale compatible OpenAI.
+- **NEMESIS Android** associe ces deux composants à une interface Android native afin de proposer un
+  agent personnel utilisable depuis le téléphone.
 
-[Recette sur Android 8.1 ARM32, limites et empreintes des trois APK](docs/RECETTE-BETA17.1-OREO.md).
-
-- **Alpine ARM32.** Le terminal, le mode Code et l’aperçu utilisent désormais le même environnement Linux : `/tmp` dans l’invité, informations du processus et du CPU disponibles, chemins Python et bibliothèques Android non transmis aux interpréteurs. Sur un noyau ARM 3.x, PRoot utilise son mode de compatibilité avec la **vraie** version du noyau et Node utilise `--jitless` (sans JIT ; WebAssembly peut être indisponible). L’installateur vérifie du code Python **et** JavaScript. Un volume beta.17 se revérifie sur place sans réinitialiser les paquets, l’utilisateur ni le workspace.
-- **Paquets après installation.** Sur ARM32, les entrées officielles Alpine 3.22 du terminal passent par le même HTTPS vérifié que lors de l’installation. Le relais privé est arrêté avec la commande, le terminal ou l’aperçu. Le fichier de dépôts d’origine, les miroirs personnels et les signatures `apk` sont conservés. Pas de résolveur effacé lorsqu’Android ne fournit pas de DNS.
-- **NemApi.** Plus de notification permanente « NEMESIS actif », de relance périodique ni de réveil du moteur au démarrage du téléphone. Une tâche déjà lancée continue quand on quitte l’interface. Android peut afficher **« Tâche NEMESIS en cours »** pendant cette tâche en arrière-plan ; elle disparaît au retour ou à la fin. Quand l’app n’est plus visible et qu’aucune tâche ne tourne, le port et le navigateur sont libérés après quatre secondes. Les discussions et le stockage de session sont conservés.
-
-## Changements depuis beta.16
-
-- **Alpine / ARM32** : sélection par ABI du processus et du binaire PRoot, reprise du téléchargement et de l’installation, activation sans écraser un volume existant, vérification des paquets et de leurs permissions. L’installateur ARM32 lit le dépôt Alpine officiel en HTTPS depuis l’application ; les signatures des paquets restent obligatoires. Voir la [note technique ARMv7](docs/ARMV7-TLS-CA-BETA11.md).
-- **Agent et Code** : une bande d’activité repliable, navigation par discussion ou projet, traitement des documents et export PDF. Les rappels ont un propriétaire et sont déclenchés par Android. Voir l’[inventaire des outils](docs/OUTILS-AGENT-CODE.md).
-- **Moteurs et stockage** : [sélection de l’inférence](docs/TOKENHARBOR.md) et [volumes Linux](docs/VOLUMES-LINUX.md). Le shell isolé et les relais réseau de la [démo](docs/PREVIEW-TOOLS.md) ne sont pas des services fournis par l’APK normal.
-
-## Vérification historique de beta.17
-
-- Comparaison de `nemapi/` et `nemapi-embedded/` contre `v0.1.0-beta.16` ; 15 tests JVM (six classes, dont celles du module autonome), cinq scripts JavaScript hors ligne et 177 tests Python réussis. Aucun test avec un vrai compte DeepSeek ni envoi d’un message au fournisseur.
-- Certificat de l’APK beta.16 publié et des trois variantes identique : SHA-256 `ac7c51518c090e438392874c77a6968d7cb16ca711850e6b068dee67188e9347`. Manifeste, ABI, ELF PRoot et assets NemApi vérifiés dans chaque APK.
-- La [fiche de validation ARM32](docs/VALIDATION-BETA17.md) distingue les résultats obtenus avec l’APK final de ceux de la candidate précédente. Debian PRoot/APT conserve ses [limites connues](docs/DEBUG-DEBIAN-PROOT-APT.md).
-
-## Fonctions de l’application
-
-- NEMESIS Agent est le parcours par défaut ; Code et les projets ont leurs sections distinctes.
-- Les projets sont des espaces Nemesis Code avec discussions et contexte partagés.
-- Les conversations, réglages et workspaces restent dans les données privées locales de l’application ; sauvegarder les éléments importants avant toute manipulation.
-
-## Reproduire les builds
-
-Utiliser JDK 21, puis dans le Codespace :
-
-```bash
-export ANDROID_HOME=/workspaces/android-sdk
-export ANDROID_SDK_ROOT=/workspaces/android-sdk
-./gradlew --no-daemon --offline -PnemesisAbis=x86,x86_64 :app:assembleRelease
-./gradlew --no-daemon --offline -PnemesisAbis=armeabi-v7a :app:assembleRelease
-./gradlew --no-daemon --offline -PnemesisAbis=arm64-v8a :app:assembleRelease
+```text
+Interface Android native
+          │
+          ▼
+Moteur NEMESIS adapté (Python embarqué)
+          │
+          ▼
+NemApi intégré (API locale + WebView)
+          │
+          ▼
+Session web DeepSeek ──► réponse au moteur et à ses outils
 ```
 
-Chaque commande produit `app/build/outputs/apk/release/app-release.apk` pour les ABI demandées. Ne jamais ajouter `credentials.txt`, clés API, cookies, keystores privés ou données d’émulateur au dépôt.
+L'adaptation Android évolue indépendamment des dépôts sources : elle ne promet pas une parité complète
+avec toutes les fonctions de NEMESIS sur ordinateur ni avec chaque variante de NemApi.
+
+## Ce que l'application apporte
+
+- **Agent personnel** avec des conversations persistantes et une mémoire contrôlable.
+- **Modes Agent, Work et Code**, avec des projets et des espaces de travail dédiés.
+- **Outils de travail intégrés** pour les conversations, les fichiers et les tâches de code, selon les
+  capacités configurées sur l'appareil.
+- **Moteur Python embarqué** : l'orchestration de l'agent s'exécute sur Android, sans serveur NEMESIS
+  externe à administrer.
+- **NemApi intégré** : l'accès au modèle passe par une session web dans la WebView, sans clé API
+  fournisseur ni facturation API au token par l'application.
+- **Données de l'application conservées localement** dans l'espace privé Android, sous réserve des
+  sauvegardes et réglages de l'appareil.
+
+## Démarrer
+
+1. Consultez la [page des releases](https://github.com/teteekoue/Nemesis-apk/releases) pour les APK
+   publiées. Si aucune APK adaptée n'y est proposée, compilez l'application depuis les sources.
+2. Installez l'application sur un appareil Android 8.0 ou ultérieur.
+3. Ouvrez l'application et connectez-vous manuellement au compte du fournisseur dans la WebView lorsque
+   nécessaire. NEMESIS ne contourne pas les validations ni les défis de connexion du fournisseur.
+4. Utilisez le mode Agent, Work ou Code et choisissez le projet ou l'espace de travail pertinent.
+
+L'accès au fournisseur dépend de sa session web et de ses propres règles. La connexion et l'inférence
+nécessitent Internet ; les outils exécutés sur l'appareil dépendent des permissions et des composants
+configurés.
+
+## Architecture du dépôt
+
+| Chemin | Rôle |
+|---|---|
+| `app/` | Application Android native, cycle de vie, interface et services |
+| `app/src/main/python/` | Adaptation Android du moteur Python NEMESIS |
+| `nemapi-embedded/` | Module NemApi intégré à l'application |
+| `nemapi/` | Sources et documentation de l'adaptation NemApi pour NEMESIS |
+| `tests/` | Tests Python, Android et JavaScript |
+| `docs/` | Documentation technique, validations et notes de fonctionnement |
+| `third_party/` | Dépendances tierces et notices associées |
+
+## Compiler depuis les sources
+
+Prérequis : JDK 21, Android SDK configuré et dépendances Gradle accessibles.
+
+```bash
+git clone https://github.com/teteekoue/Nemesis-apk.git
+cd Nemesis-apk
+./gradlew :app:assembleDebug
+```
+
+L'APK de débogage est générée dans `app/build/outputs/apk/debug/`. Pour les tests et les consignes
+propres au dépôt, consultez [`AGENTS.md`](AGENTS.md), les dossiers [`tests/`](tests/) et
+[`docs/`](docs/).
+
+## Sécurité et confidentialité
+
+- La connexion au fournisseur s'effectue dans la WebView intégrée ; les prompts envoyés au modèle
+  sont traités par le fournisseur selon ses propres conditions et règles de confidentialité.
+- Les outils de l'agent peuvent agir sur les fichiers et espaces de travail configurés. Sauvegardez
+  les données importantes et vérifiez les permissions avant de les utiliser.
+- L'API locale NemApi est destinée à l'intégration sur l'appareil. Ne l'exposez pas à un réseau public
+  ou non fiable ; une API locale ne constitue pas à elle seule une authentification entre applications.
+- Ne publiez pas de clés, cookies, sauvegardes de session ou données privées dans le dépôt.
+
+## Projets liés
+
+| Projet | Rôle |
+|---|---|
+| [NEMESIS-AGENT](https://github.com/teteekoue/NEMESIS-AGENT) | Moteur Python et agent pour ordinateur, source de l'adaptation NEMESIS |
+| [NemApi](https://github.com/teteekoue/NemApi) | Passerelle principale compatible OpenAI et extension Chromium |
+| [NemApi-Apk-standalone](https://github.com/teteekoue/NemApi-Apk-standalone) | Variante Android de NemApi utilisant une WebView persistante |
+| [NemApiBridge](https://github.com/teteekoue/NemApiBridge) | Variante Android qui pilote des applications IA natives |
+
+## Licence
+
+Le code NEMESIS Android est distribué sous **licence MIT**. Consultez [`LICENSE-NEMESIS`](LICENSE-NEMESIS)
+et [`nemapi/LICENSE-UPSTREAM`](nemapi/LICENSE-UPSTREAM). Les composants tiers embarqués conservent leurs
+licences et notices propres ; voir [`THIRD_PARTY-NATIVE.md`](THIRD_PARTY-NATIVE.md),
+[`SKILLS-SOURCES.md`](SKILLS-SOURCES.md) et les fichiers de licence associés dans le dépôt. La licence MIT
+ne couvre pas les services, marques ou contenus des fournisseurs tiers.
