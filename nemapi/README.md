@@ -1,17 +1,54 @@
-# NemApi pour NEMESIS — variante de développement
+# NemApi intégré à NEMESIS Android
 
-Copie adaptée pour le projet NEMESIS, distincte du dépôt NemApi d’origine. Seule l’intégration NEMESIS est proposée ; DeepSeek est le fournisseur de cette variante. L’interface NEMESIS est native : la WebView de NemApi sert uniquement à la connexion et aux échanges avec DeepSeek.
+Ce dossier documente l'adaptation mobile de NemApi intégrée à l'application NEMESIS Android. L'interface
+principale de NEMESIS est native ; NemApi fournit le pont local vers une session web DeepSeek ouverte
+dans la WebView de l'application.
 
-Le serveur local écoute sur `127.0.0.1:8090`. Cela ne constitue **pas** une authentification entre applications Android : la sécurité du serveur local reste à renforcer avant une utilisation de production. Ne pas exposer le port sur le réseau.
+Le dépôt principal [NemApi](https://github.com/teteekoue/NemApi) reste le projet de référence pour le
+proxy FastAPI et l'extension Chromium. L'intégration Android a son propre cycle de construction et ne
+reprend pas automatiquement toutes les fonctions du proxy principal.
 
-## Sessions
+## Fonctionnement
 
-Pour `/v1/chat/completions`, `nemesis_session: {"fresh_chat": true}` demande une nouvelle discussion ; `nemesis_session: {"conversation_url": "https://chat.deepseek.com/a/chat/s/…"}` reprend une discussion. La réponse contient `nemesis_session.conversation_url` et `url_captured`. En streaming SSE, un événement `nemesis_session` est transmis avant `[DONE]`. Le runtime conserve cette URL, suspend la session si la confirmation manque, et ne renvoie pas tout l’historique.
+```text
+Moteur NEMESIS ──► API locale NemApi ──► WebView ──► session web DeepSeek
+```
 
-## Build
+Le serveur local écoute sur `127.0.0.1:8090` et expose une API compatible OpenAI. Le runtime conserve
+l'URL de conversation associée à la session afin de poursuivre le fil sans renvoyer automatiquement
+tout l'historique à chaque requête.
 
-Dans le Codespace, avec Android SDK configuré : `./gradlew :app:testDebugUnitTest :app:assembleDebug`. Les mises à jour via `adb install -r` conservent normalement les données ; ne pas désinstaller ni effacer les données de la WebView contenant la session DeepSeek. La sauvegarde de session est sensible et reste hors Git.
+Pour `/v1/chat/completions`, le champ `nemesis_session` peut demander une nouvelle conversation avec
+`{"fresh_chat": true}` ou reprendre une URL avec
+`{"conversation_url": "https://chat.deepseek.com/a/chat/s/…"}`. La réponse communique
+`nemesis_session.conversation_url` et `url_captured` ; en SSE, l'événement `nemesis_session` précède
+`[DONE]`.
 
-## Statut
+La connexion au compte fournisseur est faite manuellement dans la WebView. NemApi n'embarque pas le
+modèle et ne contourne pas les contrôles de connexion ou de sécurité du fournisseur.
 
-Prototype non destiné à la production. L’activation automatique de la WebView après un redémarrage doit encore être améliorée. Tests réalisés sur émulateur Android 8.1 x86 ; ARMv7 n’a pas été testé. Voir `LICENSE-UPSTREAM` : les indications de licence upstream doivent être clarifiées avant redistribution.
+## Sécurité
+
+L'API est destinée à la communication locale de l'application. Elle n'assure pas à elle seule une
+authentification entre les applications Android ; ne redirigez pas le port vers un réseau public ou
+non fiable. Les prompts transmis au modèle sont soumis aux conditions et règles de confidentialité du
+fournisseur.
+
+## Développement
+
+Avec le JDK et Android SDK configurés, les tests ciblés et l'application de débogage se construisent
+avec :
+
+```bash
+./gradlew :app:testDebugUnitTest :app:assembleDebug
+```
+
+Les modifications de l'intégration doivent préserver les sessions, l'état local et les mécanismes de
+reprise. Les tests instrumentés ou les essais avec un vrai compte fournisseur doivent être distingués
+des tests synthétiques ; ne lancez pas de requête réelle sans autorisation.
+
+## Licence
+
+L'adaptation NemApi incluse dans NEMESIS Android est distribuée sous licence **MIT** ; voir
+[`LICENSE-UPSTREAM`](LICENSE-UPSTREAM). Les bibliothèques et ressources tierces conservent leurs
+licences propres, référencées dans les notices du dépôt principal.
